@@ -242,7 +242,11 @@ def tools_from_openai_format(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]
 
 
 def _split_tool_name(name: str, namespace: Optional[str] = None) -> Tuple[Optional[str], str]:
-    """Split a qualified name and validate any explicit namespace."""
+    """Split a qualified name and validate any explicit namespace.
+
+    The checks raise ValueError (the server maps it to a 400), never assert: this sits on the request
+    path, and a client's tool name (some MCP-style namespaces use '::') must not kill the handler
+    thread with an AssertionError and an empty reply."""
     prefix, separator, bare_name = name.partition("::")
     if separator:
         if namespace not in (None, prefix):
