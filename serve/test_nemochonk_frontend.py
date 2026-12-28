@@ -7,13 +7,14 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
-from serve.frontend import ChatTemplate, OutputParser, anthropic_to_messages, openai_to_messages  # noqa: E402
+from serve.frontend import ChatTemplate, OutputParser, _strip_nemochonk_thinking, anthropic_to_messages, openai_to_messages  # noqa: E402
 from serve.server import ByteTokenizer, Service  # noqa: E402
 
 TPL_PATH = ROOT / "tools" / "nemochonk" / "chat_template.jinja"
@@ -1021,6 +1022,30 @@ class TestNemoChonkFrontend(unittest.TestCase):
                        if e[0] == "content_block_start" and e[1]["content_block"].get("type") == "tool_use"]
         self.assertEqual(tool_starts, ["run_commands"])
         self.assertEqual(json.loads("".join(json_parts)), {"commands": ["pwd\nls"]})
+
+
+class NemochonkThinkStripLinear(unittest.TestCase):
+    """Strip [THINK]...[/THINK] (+ trailing whitespace) exactly as the old regex did, in linear time (an unclosed
+    run of [THINK] tags was quadratic in the request path)."""
+
+    def test_same_result_as_the_regex(self):
+        strip = _strip_nemochonk_thinking
+        self.assertEqual(strip("[THINK]plan[/THINK]Answer"), "Answer")
+        self.assertEqual(strip("a[THINK]x[/THINK] \n\tb"), "ab")
+        self.assertEqual(strip("[THINK]a[THINK]b[/THINK]c"), "c")
+        self.assertEqual(strip("[THINK]a[/THINK] [THINK]b[/THINK]"), "")
+        self.assertEqual(strip("x[/THINK]y[THINK]z[/THINK]w"), "x[/THINK]yw")
+        self.assertEqual(strip("[THINK]no close"), "[THINK]no close")
+        self.assertEqual(strip("[/THINK] stray"), "[/THINK] stray")
+        parts = strip([{"type": "text", "text": "[THINK]t[/THINK]hi"}, {"type": "image", "url": "x"},
+                       {"type": "text", "text": "[THINK]t[/THINK]"}])
+        self.assertEqual(parts, [{"type": "text", "text": "hi"}, {"type": "image", "url": "x"}])
+
+    def test_unclosed_run_is_linear(self):
+        big = "[THINK]" * 8000                       # 56 KB; the old regex took ~1.5 s
+        t0 = time.perf_counter()
+        self.assertEqual(_strip_nemochonk_thinking(big), big)
+        self.assertLess(time.perf_counter() - t0, 0.5)
 
 
 if __name__ == "__main__":
