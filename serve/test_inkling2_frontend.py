@@ -17,6 +17,7 @@ import hashlib
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -675,6 +676,18 @@ class ToolRoundTripHttp(unittest.TestCase):
             {"type": "function_call_output", "call_id": "call_1", "output": ToolRoundTrip.RESULT}]})
         self.assertIn("It is 18C in Paris.", json.dumps(out))
         self.assertIn(ToolRoundTrip.NAMED, self.sent())
+
+
+class StreamingLargeJson(unittest.TestCase):
+    def test_a_large_array_written_in_deltas_is_scanned_once(self):
+        pieces = ['<|content_invoke_tool_json|>', '{"name":"f","args":{"a":['] + ["1,"] * 6000 + [
+            '2],"n":', "1" * 2000 + "}}"]
+        r = InklingRewriter()
+        t0 = time.monotonic()
+        out = "".join(r.feed(p) for p in pieces) + r.finish()
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertIn("<arg_key>a</arg_key><arg_value>[1, 1, ", out)
+        self.assertIn("1111111111", out)
 
 
 if __name__ == "__main__":

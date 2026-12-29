@@ -7,13 +7,14 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
-from serve.frontend import ChatTemplate, OutputParser, anthropic_to_messages, openai_to_messages  # noqa: E402
+from serve.frontend import ChatTemplate, NemoChonkRewriter, OutputParser, anthropic_to_messages, openai_to_messages  # noqa: E402
 from serve.server import ByteTokenizer, Service  # noqa: E402
 
 TPL_PATH = ROOT / "tools" / "nemochonk" / "chat_template.jinja"
@@ -1076,6 +1077,17 @@ class TestNemoChonkFrontend(unittest.TestCase):
                 evs.extend(p.finish())
                 self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
                                  [("run_commands", {"commands": ["echo [TOOL_CALLS]"]})])
+
+
+class StreamingLargeJson(unittest.TestCase):
+    def test_a_large_array_written_in_deltas_is_scanned_once(self):
+        pieces = ['[TOOL_CALLS]f[ARGS]{"a":['] + ["1,"] * 6000 + ['2],"n":', "1" * 2000 + "}"]
+        r = NemoChonkRewriter()
+        t0 = time.monotonic()
+        out = "".join(r.feed(p) for p in pieces) + r.finish()
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertIn("<arg_key>a</arg_key><arg_value>[1, 1, ", out)
+        self.assertIn("1111111111", out)
 
 
 if __name__ == "__main__":

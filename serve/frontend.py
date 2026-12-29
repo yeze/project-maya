@@ -1183,7 +1183,7 @@ def _arg_value(value: str, declared) -> object:
         return value
     try:
         return json.loads(value)
-    except ValueError:
+    except (ValueError, RecursionError):     # (a deeply nested value no JSON reader should crash the answer for)
         return value
 
 
@@ -1225,7 +1225,7 @@ def _complete_before(prefix: str) -> bool:
         return True
     try:
         json.loads(s)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return True
 
@@ -1366,7 +1366,7 @@ def parse_tool_call(body: str, schema: dict | None = None, unions: bool = False,
         else:
             try:
                 args[pname] = json.loads(value)
-            except ValueError:
+            except (ValueError, RecursionError):
                 args[pname] = value
     return ToolCall(name=name, arguments=args)
 
@@ -1904,6 +1904,36 @@ def ik2_may_be_note(text: str) -> bool:
     return not t or any(t.startswith(o) or o.startswith(t) for o in IK2_NOTE_OPENINGS)
 
 
+def _json_container_complete(text: str, start: int, scan):
+    """Incremental end of the JSON array/object at `start` (None while incomplete), with its scan cursor.
+
+    The streaming tool-call parsers see a container one delta at a time.  Calling JSONDecoder.raw_decode on every
+    delta rescans the whole partial value, so a large array written in many deltas takes quadratic time; this scan
+    remembers where it stopped and walks only the new bytes (strings and their escapes are skipped)."""
+    if scan is None or scan[0] != start or scan[1] > len(text):
+        scan = (start, start, 0, False, False)
+    _, pos, depth, in_str, esc = scan
+    while pos < len(text):
+        c = text[pos]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                return pos + 1, None
+        pos += 1
+    return None, (start, pos, depth, in_str, esc)
+
+
 class InklingRewriter:
     """Inkling 2's output rewritten, as it streams, into what OutputParser reads (DeepSeek's and MiniMax's path: GLM's
     tool-call form with JSON values).  The model writes typed segments: <|content_thinking|> opens reasoning
@@ -1952,6 +1982,7 @@ class InklingRewriter:
         self.streamed = False        # <tool_call>NAME has gone out: the call is being streamed
         self.akey = ""               # the argument whose value comes next
         self.esc = False             # (astr) the last character was a backslash
+        self.jscan = None            # (aval) the incremental container scan cursor
 
     def feed(self, text: str) -> str:
         self.buf += text
@@ -2111,8 +2142,18 @@ class InklingRewriter:
                     out.append(head + '"')
                     self.sp, self.st, self.esc = self.sp + 1, "astr", False
                     continue
+                if b[self.sp] in "[{":
+                    e, self.jscan = _json_container_complete(b, self.sp, self.jscan)
+                    if e is None:
+                        break
+                    self.jscan = None
+                elif b.find(",", self.sp) < 0 and b.find("}", self.sp) < 0:
+                    break                        # (a primitive is whole only once its delimiter is in)
                 try:                             # anything else whole, once what ends a member follows it: "1500" may
                     v, e = dec.raw_decode(b, self.sp)   # still become 1500.5, "tr" true (a prefix decodes, or fails)
+                except RecursionError:
+                    self.st = "broken"           # (too deeply nested to parse: the call stays as written, not a crash)
+                    break
                 except ValueError:
                     break
                 j = e
@@ -2163,7 +2204,7 @@ class InklingRewriter:
             args = (j.get("args") if isinstance(j, dict) else None) or {}
             if not name or not isinstance(args, dict):
                 raise ValueError(self.body)
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._close() + self.body   # (not a call the parser can read: its text, as the answer's)
         val = lambda v: json.dumps(v, ensure_ascii=False).replace("<", "\\u003c")   # ("<" occurs in strings only)
         return (self._close() + CALL_START + name +
@@ -2200,6 +2241,7 @@ class NemoChonkRewriter:
         self.streamed = False
         self.akey = ""
         self.esc = False
+        self.jscan = None    # (aval) the incremental container scan cursor
 
     def _close(self) -> str:
         if self.open:
@@ -2414,8 +2456,20 @@ class NemoChonkRewriter:
                     out.append(self._open_call() + head + '"')
                     self.sp, self.st, self.esc = self.sp + 1, "astr", False
                     continue
+                if b[self.sp] in "[{":
+                    if not final:
+                        e, self.jscan = _json_container_complete(b, self.sp, self.jscan)
+                        if e is None:
+                            break
+                        self.jscan = None
+                elif (not final and b.find(",", self.sp) < 0 and b.find("}", self.sp) < 0
+                        and b.find(NC_CALL, self.sp) < 0):
+                    break                        # (a primitive is whole only once its delimiter is in)
                 try:
                     v, e = dec.raw_decode(b, self.sp)
+                except RecursionError:
+                    self.st = "broken"           # (too deeply nested to parse: the call stays as written, not a crash)
+                    continue
                 except json.JSONDecodeError as err:
                     if self._json_incomplete(b, self.sp, err, final):
                         break

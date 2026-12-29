@@ -653,5 +653,28 @@ class NemoChonkMalformedSibling(unittest.TestCase):
                 self.assertNotIn("read_files", content(evs))
 
 
+
+class DeeplyNestedArguments(unittest.TestCase):
+    """A tool argument nested past Python's recursion limit stays text / the call's text: it must not raise
+    RecursionError out of the answer (which the server answered 503 "engine could not be started")."""
+    DEEP = "[" * 10000 + "]" * 10000
+
+    def test_glm_value_stays_text(self):
+        c = parse_tool_call("f<arg_key>a</arg_key><arg_value>" + self.DEEP + "</arg_value>")
+        self.assertEqual(c.arguments["a"], self.DEEP)
+
+    def test_streamed_rewriters_do_not_raise(self):
+        for kw, text in (
+            ({"thinking": False, "nemochonk": True, "stream_tools": True},
+             '[TOOL_CALLS]f[ARGS]{"a":' + self.DEEP + "}"),
+            ({"thinking": True, "inkling": True, "stream_tools": True},
+             '<|content_invoke_tool_json|>{"name":"f","args":{"a":' + self.DEEP + "}}"),
+        ):
+            with self.subTest(kw=kw):
+                p = OutputParser(**kw)
+                evs = p.feed(text) + p.finish()
+                self.assertFalse([e for e in evs if e.kind == "tool_call"])
+                self.assertTrue(any(e.text for e in evs if e.kind == "content"))
+
 if __name__ == "__main__":
     unittest.main()
