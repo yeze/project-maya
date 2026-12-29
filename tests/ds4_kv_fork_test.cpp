@@ -1,10 +1,49 @@
 // tests/ds4_kv_fork_test.cpp - CPU-only checks for src/ds4/ds4_kv_fork.hpp.
 #include "../src/ds4/ds4_kv_fork.hpp"
+#include "../src/ds4/ds4_kv_fork_vmm.hpp"
 #include <cstdio>
 #include <vector>
 #include <cstdint>
 
 using namespace maya::ds4::kvfork;
+
+namespace {
+struct FakeVmm {
+    struct State {
+        std::vector<uint64_t> created, released, mapped, unmapped;
+        uint64_t next = 100;
+        int fail_create_at = -1;
+    };
+    static State st;
+    static bool create(int, size_t, uint64_t& h, std::string&) {
+        if (st.fail_create_at >= 0 && static_cast<int>(st.created.size()) == st.fail_create_at) return false;
+        h = st.next++; st.created.push_back(h); return true;
+    }
+    static void release(int, uint64_t& h) { st.released.push_back(h); h = 0; }
+    static bool map(int, size_t va, size_t, uint64_t h, const std::vector<int>&, void*, std::string&) {
+        st.mapped.push_back(h ^ (va << 1)); return true;
+    }
+    static void unmap(int, size_t va, size_t, uint64_t h) { st.unmapped.push_back(h ^ (va << 1)); }
+};
+FakeVmm::State FakeVmm::st;
+
+struct FailApi {
+    static int calls;
+    static bool create(int, size_t, uint64_t& h, std::string&) { ++calls; h = 7; return true; }
+    static void release(int, uint64_t&) {}
+    static bool map(int, size_t, size_t, uint64_t, const std::vector<int>&, void*, std::string&) { return true; }
+    static void unmap(int, size_t, size_t, uint64_t) {}
+};
+int FailApi::calls = 0;
+struct Fail2 : FailApi {
+    static int n;
+    static bool create(int d, size_t b, uint64_t& h, std::string& w) {
+        if (n++ == 1) return false;
+        return FailApi::create(d, b, h, w);
+    }
+};
+int Fail2::n = 0;
+}  // namespace
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
@@ -204,6 +243,41 @@ int main() {
         CHECK(!V.set_backing(&H));  // live chunk: handles must not move
         Store U(4, 100);
         CHECK(U.set_backing(&H));
+    }
+    {   // VMM adapter: native handles hidden; shared chunk maps to two VAs; release only on last ref
+        FakeVmm::st = {};
+        VmmBackingT<uint64_t, FakeVmm> B(0);
+        Store S(4, 100, 0, 0, &B);
+        auto s = S.create_session(ShareClass::Ckv);
+        CHECK(S.append(s.id, 8).ok());
+        CHECK(FakeVmm::st.created.size() == 2 && B.live_chunks() == 2 && B.live_bytes() == 200);
+        auto sn = S.checkpoint(s.id);
+        auto child = S.fork(sn.id);
+        CHECK(child.ok() && S.append(child.id, 4).ok());
+        CHECK(FakeVmm::st.created.size() == 3);  // fork allocated nothing, child tail one chunk
+        const uint64_t h0 = S.handle_of_chunk(S.session(s.id)->spans[0].chunk);
+        const uint64_t h1 = S.handle_of_chunk(S.session(child.id)->spans[0].chunk);
+        CHECK(h0 == h1 && h0 >= 1 && h0 < 100);  // local id, same handle for the shared prefix
+        CHECK(B.map_into_view(h0, 0x1000, {0}, nullptr));
+        CHECK(B.map_into_view(h0, 0x2000, {0}, nullptr));  // same native handle in two slot VAs
+        CHECK(B.view_maps(h0) == 2 && FakeVmm::st.mapped.size() == 2);
+        CHECK(FakeVmm::st.mapped[0] != FakeVmm::st.mapped[1]);
+        CHECK(B.unmap_view(h0, 0x1000) && B.view_maps(h0) == 1 && FakeVmm::st.unmapped.size() == 1);
+        CHECK(!B.unmap_view(999, 0x3000));
+        CHECK(S.release_session(s.id) && S.release_session(child.id));
+        CHECK(FakeVmm::st.released.size() == 1);  // child's exclusive tail freed; shared prefix still held
+        CHECK(S.release_snapshot(sn.id));
+        CHECK(FakeVmm::st.released.size() == 3 && B.live_chunks() == 0 && B.live_bytes() == 0);
+        CHECK(FakeVmm::st.released[0] != 0 && FakeVmm::st.released.size() == FakeVmm::st.created.size());
+        CHECK(S.charged_bytes() == 0 && S.consistent());
+    }
+    {   // VMM adapter create failure propagates as BackingFailed and releases nothing
+        FailApi::calls = 0; Fail2::n = 0;
+        VmmBackingT<uint64_t, Fail2> B(0);
+        Store S(4, 100, 0, 0, &B);
+        auto s = S.create_session(ShareClass::Ckv);
+        CHECK(S.append(s.id, 8).err == Err::BackingFailed);
+        CHECK(S.charged_bytes() == 0 && B.live_chunks() == 0 && S.consistent());
     }
     std::puts("ds4_kv_fork_test: ALL OK");
     return 0;
