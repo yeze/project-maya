@@ -34,7 +34,8 @@ def parse_prof_lines(text: str) -> list[dict]:
         r"experts gate/up ([\d.]+), waiting for the CPU lane ([\d.]+), down \+ post ([\d.]+)")
     out = []
     for lineno, line in enumerate(text.splitlines(), 1):
-        if "GPU per window" in line and "(DS4_PROF)" in line and not line.lstrip().startswith("GPU0 "):
+        if ("GPU per window" in line and "(DS4_PROF)" in line and "attention detail" not in line
+                and not line.lstrip().startswith("GPU0 ")):
             m = pat.search(line)
             if not m:
                 out.append({"lineno": lineno, "parse_error": True})
