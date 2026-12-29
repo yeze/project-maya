@@ -323,7 +323,7 @@ public:
     /// conversation s from here - feed, step, draft / verify, sample, checkpoints, slots, reset, tokens (0 at load).
     int seq_count() const;
     void seq_bind(int s);
-    void kv_pool_set_state(int seq, bool busy, bool prefill);
+    void kv_pool_set_state(int seq, bool busy, bool prefill, double active_ms = 0.0);
     bool kv_pool_take_preempted(int seq);
     int seq_bound() const;
     int64_t seq_pos(int s) const;

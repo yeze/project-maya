@@ -2592,6 +2592,7 @@ struct Model::Impl {
     std::vector<kvpool::Pool> kv_pools;
     std::vector<KvPoolSlot> kv_pool_slots;
     uint64_t kv_pool_log_grows = 0;
+    double kv_pool_idle_ms = 0.0;     // 0: off; > 0: idle leases yield only after this long without activity
     size_t kv_pool_noted_bytes = 0;   // the pool's mapped bytes the Monitor last saw
     double kv_pool_noted_ms = 0;      // ... and when (a burst's updates are coalesced)
     std::vector<std::vector<uint64_t>> kv_pool_seq_tokens;   // [slot][device]: the lease tokens last remapped
@@ -2661,6 +2662,16 @@ struct Model::Impl {
             return false;
         }
         kv_pool_tokens = (uint64_t) tv;
+        const char* idle = ds4_env("DS4_KV_IDLE_S");   // (MAYA_DS4_KV_IDLE_S or DS4_KV_IDLE_S)
+        if (idle != nullptr) {
+            char* ie = nullptr;
+            const double sec = std::strtod(idle, &ie);
+            if (ie == idle || ie == nullptr || *ie != 0 || !(sec >= 0.0) || sec > 1e9) {
+                err = "MAYA_DS4_KV_IDLE_S must be a non-negative number of seconds";
+                return false;
+            }
+            kv_pool_idle_ms = sec * 1000.0;
+        }
         uint64_t gr = 1;
         auto gcd = [](uint64_t a, uint64_t b) { while (b != 0) { uint64_t t = a % b; a = b; b = t; } return a; };
         for (const Src& s : srcs) { const uint64_t r = (uint64_t) std::max(1, s.ratio); gr = gr / gcd(gr, r) * r; }
@@ -2692,6 +2703,9 @@ struct Model::Impl {
         std::fprintf(stderr, "ds4: KV pool on: budget %llu tokens, granule %llu, VMM granule %zu B, %d slots\n",
                      (unsigned long long) kv_pool_tokens, (unsigned long long) kv_pool_granule,
                      devs.empty() ? (size_t) 0 : kv_pool_gran[0], n);
+        if (kv_pool_idle_ms > 0.0)
+            std::fprintf(stderr, "ds4: KV pool: idle leases yield only after %.1f s without activity\n",
+                         kv_pool_idle_ms / 1000.0);
         kv_pool_metrics_log("init");
         return true;
     }
@@ -2834,7 +2848,7 @@ struct Model::Impl {
         }
     }
 
-    void kv_pool_set_state(int seq, bool busy, bool prefill) {
+    void kv_pool_set_state(int seq, bool busy, bool prefill, double active_ms = 0.0) {
         if (!kv_pool_on || seq < 0 || seq >= (int) kv_pool_slots.size()) return;
         const bool was_busy = kv_pool_req_busy[(size_t) seq] != 0;
         kv_pool_req_busy[(size_t) seq] = busy ? 1 : 0;
@@ -2842,7 +2856,7 @@ struct Model::Impl {
         if (!busy) kv_pool_preempted[(size_t) seq] = 0;
         for (size_t di = 0; di < kv_pools.size(); ++di) {
             const int id = kv_pool_lease[(size_t) seq][di];
-            kv_pools[di].set_busy(id, busy);
+            kv_pools[di].set_busy(id, busy, active_ms);
             kv_pools[di].set_prefill(id, busy && prefill);
         }
         if (was_busy && !busy) kv_pool_note_changed(true);
@@ -2862,9 +2876,10 @@ struct Model::Impl {
         if (!kv_pool_on) return true;
         if (seq < 0 || seq >= (int) kv_pool_slots.size()) return true;
         bool ok = true;
+        const double active_ms = now_ms();
         for (size_t di = 0; di < devs.size(); ++di) {
             const int id = kv_pool_lease[(size_t) seq][di];
-            if (!kv_pools[di].ensure(id, tokens)) {
+            if (!kv_pools[di].ensure(id, tokens, active_ms, kv_pool_idle_ms)) {
                 kv_pools[di].add_abort();
                 if (ok) {
                     err = "kv_pool_full: KV pool budget exhausted for slot " + std::to_string(seq) + " (need " +
@@ -2883,7 +2898,7 @@ struct Model::Impl {
         // driven shrink reclaim_idle does) and try the mapping once more, so one full card does not
         // error every request until an engine restart frees it.
         if (!kv_pool_remap(seq, err)) {
-            for (size_t di = 0; di < kv_pools.size(); ++di) kv_pools[di].shrink_idle();
+            for (size_t di = 0; di < kv_pools.size(); ++di) kv_pools[di].shrink_idle(active_ms, kv_pool_idle_ms);
             kv_pool_sync_after(seq);
             if (!kv_pool_remap(seq, err)) {
                 kv_pool_metrics_log("vmm_full");
@@ -2897,6 +2912,49 @@ struct Model::Impl {
             kv_pool_metrics_log("grow");
         }
         return true;
+    }
+
+    // Explicit idle-KV yield for a memory-pressure ladder (issue 141's ladder step 2): shrink eligible
+    // idle leases on every device until need_tokens are free, then unmap the freed VMM pages and clear
+    // the shrunk conversations' cached state (their leases stay, as in the pressure path). Non-blocking;
+    // never touches a busy lease. min_idle_ms = MAYA_DS4_KV_IDLE_S (0: any idle lease can go).
+    struct KvIdleYield {
+        bool ok = false;
+        uint64_t need_tokens = 0;
+        uint64_t freed_chunks = 0;   // summed over devices, like kv_pool_metrics' chunk counters
+        uint64_t freed_tokens = 0;
+        uint64_t freed_bytes = 0;    // mapped VMM bytes released on this call
+        const char* reason = "pool_off";
+    };
+    KvIdleYield kv_pool_idle_yield(uint64_t need_tokens, double active_ms = 0.0) {
+        KvIdleYield out;
+        out.need_tokens = need_tokens;
+        if (!kv_pool_on || kv_pools.empty()) return out;
+        if (need_tokens == 0) {
+            out.ok = true;
+            out.reason = "nothing_needed";
+            return out;
+        }
+        if (active_ms <= 0.0) active_ms = now_ms();
+        const uint64_t need_chunks = std::max<uint64_t>(1, (need_tokens + kv_pool_granule - 1) / kv_pool_granule);
+        const size_t bytes_before = kv_pool_mapped_total();
+        bool all_ok = true;
+        const char* first_fail = nullptr;
+        for (size_t di = 0; di < kv_pools.size(); ++di) {
+            const kvpool::IdleYield r = kv_pools[di].idle_kv_yield(need_chunks, active_ms, kv_pool_idle_ms);
+            out.freed_chunks += r.freed_chunks;
+            if (!r.ok) {
+                all_ok = false;
+                if (first_fail == nullptr) first_fail = r.reason;
+            }
+        }
+        if (out.freed_chunks > 0) kv_pool_sync_after(-1);
+        const size_t bytes_after = kv_pool_mapped_total();
+        out.freed_bytes = bytes_before >= bytes_after ? (uint64_t) (bytes_before - bytes_after) : 0;
+        out.freed_tokens = out.freed_chunks * kv_pool_granule;
+        out.ok = all_ok && out.freed_chunks > 0;
+        out.reason = out.ok ? "enough" : (first_fail != nullptr ? first_fail : "short");
+        return out;
     }
 #else  // HIP: CUDA VMM is not available - the pool is not built; the switches are refused at load, the hooks are no-ops
     struct KvPoolArr {
@@ -2923,7 +2981,13 @@ struct Model::Impl {
         return false;
     }
     bool kv_pool_ensure(int, uint64_t, std::string&) { return true; }
-    void kv_pool_set_state(int, bool, bool) {}
+    void kv_pool_set_state(int, bool, bool, double = 0.0) {}
+    struct KvIdleYield {
+        bool ok = false;
+        uint64_t need_tokens = 0, freed_chunks = 0, freed_tokens = 0, freed_bytes = 0;
+        const char* reason = "not_built";
+    };
+    KvIdleYield kv_pool_idle_yield(uint64_t, double = 0.0) { return KvIdleYield{}; }
     bool kv_pool_take_preempted(int) { return false; }
     size_t kv_pool_mapped_bytes(size_t) const { return 0; }
     size_t kv_pool_mapped_total() const { return 0; }
@@ -38581,7 +38645,9 @@ bool Model::has_drafter() const { return p_->g.n_mtp > 0; }
 const std::vector<int32_t>& Model::tokens() const { return p_->toks; }
 int Model::seq_count() const { return p_->seq_count(); }
 void Model::seq_bind(int s) { p_->seq_bind(s); }
-void Model::kv_pool_set_state(int seq, bool busy, bool prefill) { p_->kv_pool_set_state(seq, busy, prefill); }
+void Model::kv_pool_set_state(int seq, bool busy, bool prefill, double active_ms) {
+    p_->kv_pool_set_state(seq, busy, prefill, active_ms);
+}
 bool Model::kv_pool_take_preempted(int seq) { return p_->kv_pool_take_preempted(seq); }
 bool Model::ablate_loaded() const { return !p_->abl_on.empty(); }
 void Model::set_ablate(bool on) {
