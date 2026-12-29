@@ -42,6 +42,16 @@ class H1ReportTest(unittest.TestCase):
         self.assertAlmostEqual(rep["samples"]["rows"], 8.0)
         self.assertAlmostEqual(rep["primary"]["share"], 0.025)
 
+    def test_late_post_dominated_is_indeterminate_not_suspend(self):
+        # production LATE_POST layout: stage 4 ~0 but down+post holds the CPU-lane wait
+        late = ("GPU per window (DS4_PROF): 211.19 ms (4.09 rows: 51.66 ms a row) - between layers 0.12, "
+                "attention 16.37, routing + shared expert 5.11, experts gate/up 0.00, waiting for the CPU lane 0.00, "
+                "down + post 189.58; 34 windows, 4.09 rows a window")
+        rep = r.summarize(r.parse_prof_lines(late + "\n"), [], [], 0.05)
+        self.assertEqual(rep["verdict"], "indeterminate")
+        self.assertTrue(rep["late_post_layout_suspected"])
+        self.assertGreater(rep["primary"]["down_post_share"], 0.5)
+
     def test_missing_prof_is_no_data_and_cli_exit_2(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d) / "engine.log"

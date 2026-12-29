@@ -108,20 +108,36 @@ def summarize(profs: list[dict], stats: list[dict], per_toks: list[dict], thresh
         "pcie_streamed_expert_fraction": stat.get("pcie"),
         "vram_hit_fraction": stat.get("vram_hit"),
     }
+    down_post_ms = sum(p["down_post_ms"] for p in valid)
+    down_post_share = (down_post_ms / total_ms) if total_ms > 0 else None
+    reason = "no DS4_PROF window line"
+    late_post_suspected = False
     verdict = "no_data"
     if share is not None:
-        verdict = "go" if share >= threshold else "suspend"
+        if share >= threshold:
+            verdict, reason = "go", "stage 4 (CPU-lane wait) >= threshold"
+        elif down_post_share is not None and down_post_share > 0.5:
+            # Under LATE_POST/MOE_LATE_PART the GPU waits for the CPU lane inside the
+            # down+post kernel, so stage 4 reads ~0 while stage 5 dominates.  That is a
+            # timing-point gap, not evidence that miss wait is small.
+            verdict, reason = "indeterminate", "stage 4 ~0 while down+post > 50%: CPU-lane wait likely inside late_post; run an arm with LATE_POST=0 or add explicit timing"
+            late_post_suspected = True
+        else:
+            verdict, reason = "suspend", "stage 4 (CPU-lane wait) < threshold"
     return {
         "schema_version": SCHEMA_VERSION,
         "samples": {"prof_windows": len(valid), "prof_bad_lines": len([p for p in profs if p.get("parse_error")]),
                     "stat_lines": len(stats), "per_token_lines": len(per_toks), "rows": rows},
         "threshold": threshold,
         "verdict": verdict,
+        "verdict_reason": reason,
+        "late_post_layout_suspected": late_post_suspected,
         "primary": {"metric": "DS4_PROF GPU wait for the CPU lane / profiled window",
                     "total_ms": round(total_ms, 3), "wait_cpu_ms": round(wait_ms, 3),
                     "share": None if share is None else round(share, 6),
                     "ms_per_row": None if rows <= 0 else round(wait_ms / rows, 4),
-                    "step_ms_per_row": None if rows <= 0 else round(total_ms / rows, 4)},
+                    "step_ms_per_row": None if rows <= 0 else round(total_ms / rows, 4),
+                    "down_post_share": None if down_post_share is None else round(down_post_share, 6)},
         "components": miss_wait_components,
         "timing_points": {
             "primary": "DS4_PROF stage 4 (waiting for the CPU lane): GPU time blocked while the CPU lane runs its routed experts; upper bound of hideable miss wait",
@@ -139,7 +155,7 @@ def render_md(rep: dict) -> str:
     lines = [
         "# Prefetch H1 observation report (item 137)",
         "",
-        f"schema v{rep['schema_version']}; threshold {rep['threshold']:.3f}; **verdict: {rep['verdict']}**",
+        f"schema v{rep['schema_version']}; threshold {rep['threshold']:.3f}; **verdict: {rep['verdict']}** ({rep['verdict_reason']})",
         "",
         f"- samples: prof windows {s['prof_windows']} (bad {s['prof_bad_lines']}), STAT lines {s['stat_lines']}, rows {s['rows']}",
         f"- primary: {p['metric']} = {p['wait_cpu_ms']} ms / {p['total_ms']} ms = **{p['share']}**"
