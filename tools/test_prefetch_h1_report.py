@@ -42,6 +42,21 @@ class H1ReportTest(unittest.TestCase):
         self.assertAlmostEqual(rep["samples"]["rows"], 8.0)
         self.assertAlmostEqual(rep["primary"]["share"], 0.025)
 
+    def test_window_count_tail_is_sampled_not_one(self):
+        line = ("GPU per window (DS4_PROF): 75.39 ms (4.50 rows: 16.75 ms a row) - between layers 0.13, "
+                "attention 12.89, routing + shared expert 5.02, experts gate/up 0.19, waiting for the CPU lane 4.96, "
+                "down + post 52.20; 14 windows, 4.50 rows a window")
+        prof = r.parse_prof_lines(line + "\n")
+        self.assertEqual(prof[0]["windows"], 14)
+        self.assertAlmostEqual(prof[0]["rows_per_window"], 4.5)
+        rep = r.summarize(prof, [], [], 0.05)
+        self.assertEqual(rep["samples"]["prof_windows"], 14)
+        self.assertAlmostEqual(rep["samples"]["rows"], 63.0)
+        self.assertAlmostEqual(rep["primary"]["share"], round(4.96 / 75.39, 6))
+        self.assertAlmostEqual(rep["primary"]["total_ms"], round(75.39 * 14, 3))
+        self.assertAlmostEqual(rep["primary"]["wait_cpu_ms"], round(4.96 * 14, 3))
+        self.assertEqual(rep["verdict"], "go")
+
     def test_late_post_dominated_is_indeterminate_not_suspend(self):
         # production LATE_POST layout: stage 4 ~0 but down+post holds the CPU-lane wait
         late = ("GPU per window (DS4_PROF): 211.19 ms (4.09 rows: 51.66 ms a row) - between layers 0.12, "

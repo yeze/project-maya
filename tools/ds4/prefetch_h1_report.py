@@ -31,7 +31,8 @@ def parse_prof_lines(text: str) -> list[dict]:
     pat = re.compile(
         r"GPU per window \(DS4_PROF\): ([\d.]+) ms \(([\d.]+) rows: ([\d.]+) ms a row\) - "
         r"between layers ([\d.]+), attention ([\d.]+), routing \+ shared expert ([\d.]+), "
-        r"experts gate/up ([\d.]+), waiting for the CPU lane ([\d.]+), down \+ post ([\d.]+)")
+        r"experts gate/up ([\d.]+), waiting for the CPU lane ([\d.]+), down \+ post ([\d.]+)"
+        r"(?:; (\d+) windows, ([\d.]+) rows a window)?")
     out = []
     for lineno, line in enumerate(text.splitlines(), 1):
         if ("GPU per window" in line and "(DS4_PROF)" in line and "attention detail" not in line
@@ -40,9 +41,12 @@ def parse_prof_lines(text: str) -> list[dict]:
             if not m:
                 out.append({"lineno": lineno, "parse_error": True})
                 continue
-            vals = [float(x) for x in m.groups()]
-            total, rows, _per_row, between, attn, routing, gate_up, wait_cpu, down_post = vals
+            total, rows, _per_row, between, attn, routing, gate_up, wait_cpu, down_post = [
+                float(x) for x in m.groups()[:9]]
+            windows = int(m.group(10)) if m.group(10) is not None else 1
+            rows_per_window = float(m.group(11)) if m.group(11) is not None else rows
             out.append({"lineno": lineno, "parse_error": False, "total_ms": total, "rows": rows,
+                        "windows": max(1, windows), "rows_per_window": rows_per_window,
                         "between_ms": between, "attention_ms": attn, "routing_shared_ms": routing,
                         "gate_up_ms": gate_up, "wait_cpu_ms": wait_cpu, "down_post_ms": down_post})
     return out
@@ -89,9 +93,12 @@ def parse_per_token_lines(text: str) -> list[dict]:
 
 def summarize(profs: list[dict], stats: list[dict], per_toks: list[dict], threshold: float = DEFAULT_THRESHOLD) -> dict:
     valid = [p for p in profs if not p.get("parse_error")]
-    total_ms = sum(p["total_ms"] for p in valid)
-    wait_ms = sum(p["wait_cpu_ms"] for p in valid)
-    rows = sum(p["rows"] for p in valid)
+    # each DS4_PROF summary line reports the average window's time and its window
+    # count; weight by windows so multi-line logs are not summed as one window each.
+    windows = sum(p["windows"] for p in valid)
+    total_ms = sum(p["total_ms"] * p["windows"] for p in valid)
+    wait_ms = sum(p["wait_cpu_ms"] * p["windows"] for p in valid)
+    rows = sum(p["rows_per_window"] * p["windows"] for p in valid)
     share = (wait_ms / total_ms) if total_ms > 0 else None
     stat = stats[-1] if stats else {}
     per_tok = per_toks[-1] if per_toks else {}
@@ -109,7 +116,7 @@ def summarize(profs: list[dict], stats: list[dict], per_toks: list[dict], thresh
         "pcie_streamed_expert_fraction": stat.get("pcie"),
         "vram_hit_fraction": stat.get("vram_hit"),
     }
-    down_post_ms = sum(p["down_post_ms"] for p in valid)
+    down_post_ms = sum(p["down_post_ms"] * p["windows"] for p in valid)
     down_post_share = (down_post_ms / total_ms) if total_ms > 0 else None
     reason = "no DS4_PROF window line"
     late_post_suspected = False
@@ -127,13 +134,14 @@ def summarize(profs: list[dict], stats: list[dict], per_toks: list[dict], thresh
             verdict, reason = "suspend", "stage 4 (CPU-lane wait) < threshold"
     return {
         "schema_version": SCHEMA_VERSION,
-        "samples": {"prof_windows": len(valid), "prof_bad_lines": len([p for p in profs if p.get("parse_error")]),
-                    "stat_lines": len(stats), "per_token_lines": len(per_toks), "rows": rows},
+        "samples": {"prof_windows": windows, "prof_lines": len(valid),
+                    "prof_bad_lines": len([p for p in profs if p.get("parse_error")]),
+                    "stat_lines": len(stats), "per_token_lines": len(per_toks), "rows": round(rows, 4)},
         "threshold": threshold,
         "verdict": verdict,
         "verdict_reason": reason,
         "late_post_layout_suspected": late_post_suspected,
-        "primary": {"metric": "DS4_PROF GPU wait for the CPU lane / profiled window",
+        "primary": {"metric": "DS4_PROF GPU wait for the CPU lane / total profiled time (weighted by windows)",
                     "total_ms": round(total_ms, 3), "wait_cpu_ms": round(wait_ms, 3),
                     "share": None if share is None else round(share, 6),
                     "ms_per_row": None if rows <= 0 else round(wait_ms / rows, 4),
@@ -158,7 +166,7 @@ def render_md(rep: dict) -> str:
         "",
         f"schema v{rep['schema_version']}; threshold {rep['threshold']:.3f}; **verdict: {rep['verdict']}** ({rep['verdict_reason']})",
         "",
-        f"- samples: prof windows {s['prof_windows']} (bad {s['prof_bad_lines']}), STAT lines {s['stat_lines']}, rows {s['rows']}",
+        f"- samples: prof windows {s['prof_windows']} ({s['prof_lines']} lines, bad {s['prof_bad_lines']}), STAT lines {s['stat_lines']}, rows {s['rows']}",
         f"- primary: {p['metric']} = {p['wait_cpu_ms']} ms / {p['total_ms']} ms = **{p['share']}**"
         f" ({p['ms_per_row']} ms/row wait of {p['step_ms_per_row']} ms/row step)",
         f"- components: GPU wait {c['gpu_wait_cpu_lane_ms_per_step']} ms/step; CPU-lane RAM-store wait "
