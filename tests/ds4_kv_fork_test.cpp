@@ -1,0 +1,124 @@
+// tests/ds4_kv_fork_test.cpp - CPU-only checks for src/ds4/ds4_kv_fork.hpp.
+#include "../src/ds4/ds4_kv_fork.hpp"
+#include <cstdio>
+#include <vector>
+
+using namespace maya::ds4::kvfork;
+
+#define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
+
+int main() {
+    {   // append + checkpoint + fork: shared chunks are refcounted, appends are exclusive (CoW)
+        Store S(4, 100);  // 4 tokens per 100-byte granule
+        auto s = S.create_session(ShareClass::Ckv);
+        CHECK(s.ok());
+        CHECK(S.append(s.id, 8).ok());
+        CHECK(S.charged_bytes() == 200 && S.consistent());
+        auto snap = S.checkpoint(s.id);
+        CHECK(snap.ok() && S.snapshot_count() == 1);
+        CHECK(S.exclusive_bytes(snap.id) == 0);  // shared with the still-live session
+        auto child = S.fork(snap.id);
+        CHECK(child.ok());
+        CHECK(S.append(child.id, 4).ok());
+        CHECK(S.append(s.id, 4).ok());
+        const Session* ps = S.session(s.id);
+        const Session* cs = S.session(child.id);
+        CHECK(ps && cs && ps->tokens == 12 && cs->tokens == 12);
+        CHECK(S.charged_bytes() == 400);  // shared 200 + parent new 100 + child new 100
+        CHECK(S.consistent());
+        // parent/child appends are different chunks; shared prefix chunks are untouched
+        const Span& pnew = ps->spans.back();
+        const Span& cnew = cs->spans.back();
+        CHECK(pnew.chunk != cnew.chunk && pnew.logical_start == 8 && cnew.logical_start == 8);
+        // releasing the live sessions leaves the snapshot holding the shared prefix
+        CHECK(S.release_session(s.id) && S.release_session(child.id));
+        CHECK(S.charged_bytes() == 200 && S.consistent());
+        CHECK(S.exclusive_bytes(snap.id) == 200);
+        CHECK(S.release_snapshot(snap.id));
+        CHECK(S.charged_bytes() == 0 && S.snapshot_count() == 0 && S.consistent());
+        CHECK(S.stats().bytes_freed == 400 && S.stats().chunks_freed == 4);
+    }
+    {   // checkpoint floors to whole granules: the partial tail granule is not shared
+        Store S(4, 100);
+        auto s = S.create_session(ShareClass::Ik);
+        CHECK(S.append(s.id, 6).ok());  // spans: 4 (full) + 2 (partial), 200 bytes
+        auto snap = S.checkpoint(s.id, 6);
+        CHECK(snap.ok());
+        CHECK(S.snapshot(snap.id)->tokens == 4);
+        CHECK(S.snapshot(snap.id)->spans.size() == 1);
+        CHECK(S.exclusive_bytes(snap.id) == 0);  // the one shared chunk is still in the session
+        auto child = S.fork(snap.id);
+        CHECK(S.append(child.id, 2).ok());       // starts at logical 4, allocates its own tail
+        CHECK(S.session(child.id)->tokens == 6);
+        CHECK(S.session(child.id)->spans.front().chunk != S.session(child.id)->spans.back().chunk);
+        CHECK(S.charged_bytes() == 300);         // session 200 + child tail 100; snapshot shares the prefix
+        CHECK(S.consistent());
+    }
+    {   // non-shareable classes refuse checkpoint/fork; nothing is refcounted
+        Store S(4, 100);
+        for (ShareClass c : {ShareClass::WindowRing, ShareClass::Draft, ShareClass::Recent, ShareClass::Vision, ShareClass::Other}) {
+            auto s = S.create_session(c);
+            CHECK(S.append(s.id, 4).ok());
+            auto r = S.checkpoint(s.id);
+            CHECK(r.err == Err::NotShareable);
+            CHECK(S.snapshot_count() == 0 && S.consistent());
+        }
+    }
+    {   // snapshot quota and unaccepted state gates
+        Store S(4, 100, 1);  // one snapshot at a time
+        auto s = S.create_session(ShareClass::Ckv, /*accepted=*/false);
+        CHECK(S.append(s.id, 4).ok());
+        CHECK(S.checkpoint(s.id).err == Err::NotAccepted);
+        auto ok = S.create_session(ShareClass::Ckv);
+        CHECK(S.append(ok.id, 4).ok());
+        auto a = S.checkpoint(ok.id);
+        CHECK(a.ok());
+        CHECK(S.checkpoint(ok.id).err == Err::Quota);
+        CHECK(S.release_snapshot(a.id));
+        CHECK(S.checkpoint(ok.id).ok());
+    }
+    {   // eviction pricing: lowest replay-savings per exclusive byte first; pinned skipped;
+        Store P(4, 100);
+        P.set_prefill_model(1.0, 1000);  // ms per prefill token
+        auto s1 = P.create_session(ShareClass::Ckv);
+        CHECK(P.append(s1.id, 2).ok());  // partial append in two pieces -> 2 chunks (200 B) for 4 tokens
+        CHECK(P.append(s1.id, 2).ok());
+        auto snap1 = P.checkpoint(s1.id);
+        CHECK(snap1.ok() && P.release_session(s1.id));  // 200B exclusive, value 4/200 = 0.02
+        auto s2 = P.create_session(ShareClass::Ckv);
+        CHECK(P.append(s2.id, 4).ok());  // 1 chunk (100 B) for 4 tokens -> 4/100 = 0.04
+        auto snap2 = P.checkpoint(s2.id);
+        CHECK(snap2.ok() && P.release_session(s2.id));
+        CHECK(P.exclusive_bytes(snap1.id) == 200 && P.exclusive_bytes(snap2.id) == 100);
+        CHECK(P.value_per_byte(snap1.id) < P.value_per_byte(snap2.id));
+        auto order = P.eviction_order();
+        CHECK(order.size() == 2 && order[0] == snap1.id && order[1] == snap2.id);
+        P.pin_snapshot(snap1.id, true);  // cheap but pinned: must be skipped, evict snap2 next
+        auto ev = P.evict_snapshots(100);
+        CHECK(ev.met_need && ev.freed_bytes == 100);
+        CHECK(ev.evicted == std::vector<uint64_t>{snap2.id});
+        CHECK(P.consistent() && P.charged_bytes() == 200 && P.snapshot_count() == 1);
+        CHECK(P.release_snapshot(snap1.id) && P.charged_bytes() == 0 && P.consistent());
+    }
+    {   // a snapshot shared with a live session has exclusive_bytes 0 and cannot be evicted for bytes
+        Store S(4, 100);
+        S.set_prefill_model(5.0, 1000);
+        auto s = S.create_session(ShareClass::Ckv);
+        CHECK(S.append(s.id, 4).ok());
+        auto sn = S.checkpoint(s.id);
+        CHECK(S.exclusive_bytes(sn.id) == 0 && S.value_per_byte(sn.id) == 0.0);
+        auto ev = S.evict_snapshots(100);
+        CHECK(!ev.met_need && ev.freed_bytes == 0 && ev.evicted.empty());
+        CHECK(S.snapshot_count() == 1 && S.consistent());
+    }
+    {   // byte budget refuses an append without leaking chunks
+        Store B(4, 100, 0, 200);
+        auto s = B.create_session(ShareClass::Ckv);
+        CHECK(B.append(s.id, 8).ok());            // 200 bytes used
+        CHECK(B.append(s.id, 4).err == Err::OutOfMemory);
+        CHECK(B.charged_bytes() == 200 && B.consistent());
+        CHECK(B.release_session(s.id) && B.charged_bytes() == 0 && B.consistent());
+    }
+    std::puts("ds4_kv_fork_test: ALL OK");
+    return 0;
+}
