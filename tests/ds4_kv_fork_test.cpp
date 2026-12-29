@@ -77,28 +77,66 @@ int main() {
         CHECK(S.release_snapshot(a.id));
         CHECK(S.checkpoint(ok.id).ok());
     }
-    {   // eviction pricing: lowest replay-savings per exclusive byte first; pinned skipped;
+    {   // append backfills the private tail chunk: 4 x 500 tokens with gt=1024 use 2 granules, not 4
+        Store A(1024, 1000);
+        auto s = A.create_session(ShareClass::Ckv);
+        CHECK(A.append(s.id, 500).ok());
+        CHECK(A.charged_bytes() == 1000);
+        CHECK(A.append(s.id, 500).ok());   // fills the remaining 524 of chunk 1
+        CHECK(A.charged_bytes() == 1000);
+        CHECK(A.append(s.id, 500).ok());   // 24 fill + 476 in a new chunk
+        CHECK(A.charged_bytes() == 2000);
+        CHECK(A.append(s.id, 500).ok());   // fills the new chunk to 976; still 2 granules
+        CHECK(A.charged_bytes() == 2000);
+        CHECK(A.session(s.id)->tokens == 2000);
+        CHECK(A.consistent());
+        auto sn = A.checkpoint(s.id, 2000);  // target 1024: shares only chunk 1
+        CHECK(sn.ok() && A.snapshot(sn.id)->tokens == 1024);
+        CHECK(A.snapshot(sn.id)->spans.size() == 1);
+        CHECK(A.session(s.id)->spans[0].chunk != A.session(s.id)->spans[1].chunk);
+        CHECK(A.session(s.id)->spans[0].len_tokens == 1024);
+        CHECK(A.session(s.id)->spans[1].len_tokens == 976);
+        // a shared tail chunk cannot be backfilled; a new append gets a new chunk
+        auto child = A.fork(sn.id);
+        CHECK(A.append(child.id, 100).ok());
+        CHECK(A.session(child.id)->spans.size() == 2);  // shared prefix + new exclusive chunk
+        CHECK(A.charged_bytes() == 3000);
+        CHECK(A.consistent());
+    }
+    {   // eviction pricing: lower replay savings per exclusive byte first; pinned skipped
         Store P(4, 100);
-        P.set_prefill_model(1.0, 1000);  // ms per prefill token
+        P.set_prefill_model(1.0, 4);  // replayable cap 4 tokens
         auto s1 = P.create_session(ShareClass::Ckv);
-        CHECK(P.append(s1.id, 2).ok());  // partial append in two pieces -> 2 chunks (200 B) for 4 tokens
-        CHECK(P.append(s1.id, 2).ok());
+        CHECK(P.append(s1.id, 4).ok());  // 100B, saved 4ms -> 0.04 ms/byte
         auto snap1 = P.checkpoint(s1.id);
-        CHECK(snap1.ok() && P.release_session(s1.id));  // 200B exclusive, value 4/200 = 0.02
+        CHECK(snap1.ok() && P.release_session(s1.id));
         auto s2 = P.create_session(ShareClass::Ckv);
-        CHECK(P.append(s2.id, 4).ok());  // 1 chunk (100 B) for 4 tokens -> 4/100 = 0.04
+        CHECK(P.append(s2.id, 8).ok());  // 200B, saved min(8,4)=4ms -> 0.02 ms/byte
         auto snap2 = P.checkpoint(s2.id);
         CHECK(snap2.ok() && P.release_session(s2.id));
-        CHECK(P.exclusive_bytes(snap1.id) == 200 && P.exclusive_bytes(snap2.id) == 100);
-        CHECK(P.value_per_byte(snap1.id) < P.value_per_byte(snap2.id));
+        CHECK(P.exclusive_bytes(snap1.id) == 100 && P.exclusive_bytes(snap2.id) == 200);
+        CHECK(P.value_per_byte(snap2.id) < P.value_per_byte(snap1.id));
         auto order = P.eviction_order();
-        CHECK(order.size() == 2 && order[0] == snap1.id && order[1] == snap2.id);
-        P.pin_snapshot(snap1.id, true);  // cheap but pinned: must be skipped, evict snap2 next
+        CHECK(order.size() == 2 && order[0] == snap2.id && order[1] == snap1.id);
+        P.pin_snapshot(snap2.id, true);  // cheap but pinned: skip it, evict snap1
         auto ev = P.evict_snapshots(100);
         CHECK(ev.met_need && ev.freed_bytes == 100);
-        CHECK(ev.evicted == std::vector<uint64_t>{snap2.id});
+        CHECK(ev.evicted == std::vector<uint64_t>{snap1.id});
         CHECK(P.consistent() && P.charged_bytes() == 200 && P.snapshot_count() == 1);
-        CHECK(P.release_snapshot(snap1.id) && P.charged_bytes() == 0 && P.consistent());
+        CHECK(P.release_snapshot(snap2.id) && P.charged_bytes() == 0 && P.consistent());
+        CHECK(P.value_per_byte(9999) == 0.0);  // unknown id is not dereferenced
+    }
+    {   // bad config, failed checkpoint leaves zero side effects
+        Store Z(0, 100);
+        CHECK(Z.create_session(ShareClass::Ckv).err == Err::BadConfig);
+        Store F(4, 100);
+        auto s = F.create_session(ShareClass::Ckv);
+        CHECK(F.append(s.id, 4).ok());
+        const auto before = F.stats();
+        CHECK(F.checkpoint(s.id, 8).err == Err::BadPosition);
+        CHECK(F.snapshot_count() == 0 && F.stats().chunks_allocated == before.chunks_allocated);
+        CHECK(F.consistent());
+        CHECK(F.release_session(s.id) && F.charged_bytes() == 0 && F.consistent());
     }
     {   // a snapshot shared with a live session has exclusive_bytes 0 and cannot be evicted for bytes
         Store S(4, 100);

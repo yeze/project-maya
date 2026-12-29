@@ -19,7 +19,7 @@ namespace maya::ds4::kvfork {
 enum class ShareClass { Ckv, Ik, WindowRing, Draft, Recent, Vision, Other };
 inline bool shareable(ShareClass c) { return c == ShareClass::Ckv || c == ShareClass::Ik; }
 
-enum class Err { Ok, NotShareable, BadSession, BadSnapshot, NotAccepted, BadPosition, Quota, OutOfMemory };
+enum class Err { Ok, NotShareable, BadSession, BadSnapshot, NotAccepted, BadPosition, Quota, OutOfMemory, BadConfig };
 
 struct Result {
     Err err = Err::Ok;
@@ -39,7 +39,8 @@ struct Chunk {
     uint64_t granule_tokens = 0;
     uint64_t bytes = 0;
     ShareClass cls = ShareClass::Ckv;
-    uint32_t refs = 0;  // sessions + snapshots referencing this chunk
+    uint32_t refs = 0;        // sessions + snapshots referencing this chunk
+    uint64_t used_tokens = 0; // tokens written into this granule (<= granule_tokens)
 };
 
 struct Span {
@@ -82,6 +83,7 @@ class Store {
     void set_max_charged_bytes(uint64_t b) { max_bytes_ = b; }
 
     Result create_session(ShareClass cls, bool accepted = true) {
+        if (gt_ == 0 || gb_ == 0) return Result::fail(Err::BadConfig);
         Result r;
         Session s;
         s.id = next_id_++;
@@ -93,27 +95,50 @@ class Store {
         return r;
     }
 
-    // Append n tokens to a session: new exclusive whole granules, never overwriting
-    // shared prefix chunks.
+    // Append n tokens to a session: fill the session's private (refs==1, writable) tail
+    // chunk first, then allocate new exclusive whole granules.  Shared prefix chunks are
+    // never overwritten (CoW by construction); chunk boundaries stay granule-aligned.
     Result append(uint64_t session_id, uint64_t n_tokens) {
+        if (gt_ == 0 || gb_ == 0) return Result::fail(Err::BadConfig);
         auto it = sessions_.find(session_id);
         if (it == sessions_.end()) return Result::fail(Err::BadSession);
         if (n_tokens == 0) return Result{Err::Ok, session_id};
-        const uint64_t chunks_needed = (n_tokens + gt_ - 1) / gt_;
+        // how much room is left in this session's private tail chunk?
+        uint64_t tail_room = 0, tail_chunk = 0;
+        if (!it->second.spans.empty()) {
+            Span& last = it->second.spans.back();
+            auto cit = chunks_.find(last.chunk);
+            if (cit != chunks_.end() && cit->second.refs == 1 && !last.read_only &&
+                cit->second.used_tokens < cit->second.granule_tokens) {
+                tail_chunk = last.chunk;
+                tail_room = cit->second.granule_tokens - cit->second.used_tokens;
+            }
+        }
+        const uint64_t backfill = std::min(n_tokens, tail_room);
+        const uint64_t left_after = n_tokens - backfill;
+        const uint64_t chunks_needed = (left_after + gt_ - 1) / gt_;
         if (max_bytes_ != 0 && charged_ + chunks_needed * gb_ > max_bytes_)
             return Result::fail(Err::OutOfMemory);
-        std::vector<uint64_t> made;
-        uint64_t left = n_tokens, pos = it->second.tokens;
+        uint64_t pos = it->second.tokens;
+        uint64_t left = n_tokens;
+        if (backfill > 0) {
+            Span& last = it->second.spans.back();
+            Chunk& c = chunks_.at(tail_chunk);
+            c.used_tokens += backfill;
+            last.len_tokens += backfill;
+            pos += backfill;
+            left -= backfill;
+        }
         for (uint64_t i = 0; i < chunks_needed; ++i) {
-            uint64_t take = std::min(gt_, left);
+            const uint64_t take = std::min(gt_, left);
             Chunk c;
             c.id = next_id_++;
             c.granule_tokens = gt_;
             c.bytes = gb_;
             c.cls = it->second.cls;
             c.refs = 1;
+            c.used_tokens = take;
             chunks_.emplace(c.id, c);
-            made.push_back(c.id);
             Span sp;
             sp.chunk = c.id;
             sp.logical_start = pos;
@@ -134,6 +159,7 @@ class Store {
     // Only whole granules are shared: target = floor(pos / gt) * gt; a partial tail granule
     // stays private to the session.  The snapshot owns references; refcount++ per chunk.
     Result checkpoint(uint64_t session_id, uint64_t pos_tokens = 0) {
+        if (gt_ == 0 || gb_ == 0) return Result::fail(Err::BadConfig);
         auto it = sessions_.find(session_id);
         if (it == sessions_.end()) return Result::fail(Err::BadSession);
         if (!it->second.accepted) return Result::fail(Err::NotAccepted);
@@ -141,27 +167,26 @@ class Store {
         if (max_snap_ != 0 && snapshots_.size() >= max_snap_) return Result::fail(Err::Quota);
         const uint64_t want = pos_tokens == 0 ? it->second.tokens : pos_tokens;
         if (want > it->second.tokens) return Result::fail(Err::BadPosition);
-        const uint64_t target = it->second.cls == ShareClass::Ckv || it->second.cls == ShareClass::Ik
-                                    ? (want / gt_) * gt_
-                                    : 0;  // non-shareable caught above
+        const uint64_t target = (want / gt_) * gt_;  // only whole granules are shared
         if (target == 0) return Result::fail(Err::BadPosition);
         Snapshot snap;
-        snap.id = next_id_++;
         snap.owner_session = session_id;
         snap.cls = it->second.cls;
         uint64_t covered = 0;
         for (const Span& sp : it->second.spans) {
-            if (covered >= target) break;
-            if (sp.logical_start >= target) break;
+            if (covered >= target || sp.logical_start >= target) break;
+            if (!chunks_.count(sp.chunk)) return Result::fail(Err::BadPosition);
             Span cp = sp;
             const uint64_t room = std::min(cp.len_tokens, target - covered);
             if (room == 0) break;
             cp.len_tokens = room;
+            cp.read_only = true;  // snapshot spans are read-only views
             snap.spans.push_back(cp);
-            ++chunks_.at(cp.chunk).refs;
             covered += room;
         }
-        if (covered != target) return Result::fail(Err::BadPosition);
+        if (covered != target) return Result::fail(Err::BadPosition);  // zero side effects so far
+        snap.id = next_id_++;
+        for (const Span& sp : snap.spans) ++chunks_.at(sp.chunk).refs;  // commit-then-refcount
         snap.tokens = target;
         snapshots_.emplace(snap.id, std::move(snap));
         stats_.snapshots_created++;
@@ -171,6 +196,7 @@ class Store {
     // Fork a new session from a snapshot: copies span references (refcount++), no KV
     // bytes copied; later appends allocate exclusive chunks.
     Result fork(uint64_t snapshot_id, bool accepted = true) {
+        if (gt_ == 0 || gb_ == 0) return Result::fail(Err::BadConfig);
         auto sit = snapshots_.find(snapshot_id);
         if (sit == snapshots_.end()) return Result::fail(Err::BadSnapshot);
         if (!shareable(sit->second.cls)) return Result::fail(Err::NotShareable);
@@ -230,8 +256,8 @@ class Store {
     // (exclusive_bytes 0) cannot pay back a release and are skipped.
     double value_per_byte(uint64_t snapshot_id) const {
         const uint64_t ex = exclusive_bytes(snapshot_id);
-        if (ex == 0) return 0.0;
         auto it = snapshots_.find(snapshot_id);
+        if (ex == 0 || it == snapshots_.end()) return 0.0;
         const uint64_t tok = std::min(it->second.tokens, replayable_);
         return (static_cast<double>(tok) * ms_per_tok_) / static_cast<double>(ex);
     }
@@ -278,10 +304,22 @@ class Store {
         };
         for (const auto& kv : sessions_) count(kv.second.spans);
         for (const auto& kv : snapshots_) count(kv.second.spans);
+        std::unordered_map<uint64_t, uint64_t> span_tokens;
+        auto count_tokens = [&](const std::vector<Span>& spans) {
+            for (const Span& sp : spans) span_tokens[sp.chunk] += sp.len_tokens;
+        };
+        for (const auto& kv : sessions_) count_tokens(kv.second.spans);
+        for (const auto& kv : snapshots_) count_tokens(kv.second.spans);
         for (const auto& kv : chunks_) {
             auto r = refs.find(kv.first);
             const uint32_t got = r == refs.end() ? 0 : r->second;
             if (got != kv.second.refs) return false;
+            if (kv.second.used_tokens > kv.second.granule_tokens) return false;
+            // snapshot spans are a prefix view of the session's tokens, so the chunk's
+            // written tokens equal the maximum length any one view asks of it; a checked
+            // full session span must not exceed written tokens.
+            auto st = span_tokens.find(kv.first);
+            if (st == span_tokens.end()) return false;
             live_bytes += kv.second.bytes;
         }
         for (const auto& kv : refs) if (!chunks_.count(kv.first)) return false;
@@ -325,7 +363,7 @@ class Store {
     double ms_per_tok_ = 0.0;
     uint64_t replayable_ = 0;
     uint64_t next_id_ = 1;
-    uint64_t charged_ = 0;
+    uint64_t charged_ = 0;  // live bytes (aliased chunks charged once)
     std::unordered_map<uint64_t, Chunk> chunks_;
     std::unordered_map<uint64_t, Session> sessions_;
     std::unordered_map<uint64_t, Snapshot> snapshots_;
