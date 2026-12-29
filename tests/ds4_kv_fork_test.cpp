@@ -2,6 +2,7 @@
 #include "../src/ds4/ds4_kv_fork.hpp"
 #include <cstdio>
 #include <vector>
+#include <cstdint>
 
 using namespace maya::ds4::kvfork;
 
@@ -156,6 +157,53 @@ int main() {
         CHECK(B.append(s.id, 4).err == Err::OutOfMemory);
         CHECK(B.charged_bytes() == 200 && B.consistent());
         CHECK(B.release_session(s.id) && B.charged_bytes() == 0 && B.consistent());
+    }
+    {   // Backing: one handle per allocated chunk; fork/checkpoint reuse handles; last ref frees
+        struct FakeBacking : Backing {
+            uint64_t next = 1, allocs = 0, releases = 0;
+            std::vector<uint64_t> freed;
+            int fail_at = -1;  // 0-based allocation index that fails (-1: never)
+            bool allocate(uint64_t bytes, ShareClass, uint64_t& handle) override {
+                if (fail_at >= 0 && static_cast<int>(allocs) == fail_at) return false;
+                handle = next++; ++allocs; (void)bytes; return true;
+            }
+            void release(uint64_t handle) override { ++releases; freed.push_back(handle); }
+        } F;
+        Store S(4, 100, 0, 0, &F);
+        auto s = S.create_session(ShareClass::Ckv);
+        CHECK(S.append(s.id, 8).ok());
+        CHECK(F.allocs == 2 && F.releases == 0);
+        auto sn = S.checkpoint(s.id);
+        CHECK(sn.ok());
+        auto child = S.fork(sn.id);
+        CHECK(child.ok());
+        CHECK(S.append(child.id, 4).ok());
+        CHECK(S.append(s.id, 4).ok());
+        CHECK(F.allocs == 4);  // two prefix + two exclusive tails; fork/checkpoint allocate nothing
+        const uint64_t h_prefix = S.handle_of_chunk(S.session(s.id)->spans[0].chunk);
+        const uint64_t h_sub = S.handle_of_chunk(S.session(child.id)->spans.back().chunk);
+        CHECK(h_prefix != 0 && h_sub != 0 && h_prefix != h_sub);
+        CHECK(S.consistent());
+        CHECK(S.release_session(s.id) && S.release_session(child.id));
+        CHECK(F.releases == 2);  // the two exclusive tails; the prefix is still held by the snapshot
+        CHECK(S.release_snapshot(sn.id));
+        CHECK(F.releases == 4 && F.freed.size() == 4);
+        CHECK(S.charged_bytes() == 0 && S.consistent());
+        // backing allocation failure rolls back already-allocated handles and leaves the ledger untouched
+        FakeBacking G; G.fail_at = 1;  // second chunk fails
+        Store T(4, 100, 0, 0, &G);
+        auto ts = T.create_session(ShareClass::Ckv);
+        CHECK(T.append(ts.id, 8).err == Err::BackingFailed);
+        CHECK(G.allocs == 1 && G.releases == 1);  // first handle released, no chunk leaked
+        CHECK(T.charged_bytes() == 0 && T.session(ts.id)->tokens == 0 && T.consistent());
+        // set_backing refuses while chunks are live; accepts on an empty store
+        FakeBacking H;
+        Store V(4, 100);
+        auto vs = V.create_session(ShareClass::Ckv);
+        CHECK(V.append(vs.id, 4).ok());
+        CHECK(!V.set_backing(&H));  // live chunk: handles must not move
+        Store U(4, 100);
+        CHECK(U.set_backing(&H));
     }
     std::puts("ds4_kv_fork_test: ALL OK");
     return 0;

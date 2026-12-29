@@ -19,7 +19,7 @@ namespace maya::ds4::kvfork {
 enum class ShareClass { Ckv, Ik, WindowRing, Draft, Recent, Vision, Other };
 inline bool shareable(ShareClass c) { return c == ShareClass::Ckv || c == ShareClass::Ik; }
 
-enum class Err { Ok, NotShareable, BadSession, BadSnapshot, NotAccepted, BadPosition, Quota, OutOfMemory, BadConfig };
+enum class Err { Ok, NotShareable, BadSession, BadSnapshot, NotAccepted, BadPosition, Quota, OutOfMemory, BadConfig, BackingFailed };
 
 struct Result {
     Err err = Err::Ok;
@@ -41,6 +41,7 @@ struct Chunk {
     ShareClass cls = ShareClass::Ckv;
     uint32_t refs = 0;        // sessions + snapshots referencing this chunk
     uint64_t used_tokens = 0; // tokens written into this granule (<= granule_tokens)
+    uint64_t handle = 0;      // backing handle when a Backing is attached (opaque to this layer)
 };
 
 struct Span {
@@ -67,13 +68,36 @@ struct Snapshot {
     bool pinned = false;
 };
 
+// Physical backing contract (e.g. a VMM pool's chunk table): the store asks for one
+// opaque handle per chunk on first allocation and releases it only when the last
+// session/snapshot reference is dropped (fork/checkpoint never allocate or copy).
+// The backing owner performs map/unmap of that handle into slot views; this layer
+// only keeps the handle lifetime aligned with the share graph.
+class Backing {
+  public:
+    virtual ~Backing() = default;
+    virtual bool allocate(uint64_t bytes, ShareClass cls, uint64_t& handle) = 0;
+    virtual void release(uint64_t handle) = 0;
+};
+
 class Store {
   public:
     // granule_tokens/granule_bytes: one VMM granule's shape; 0 snapshot quota = unlimited.
     Store(uint64_t granule_tokens, uint64_t granule_bytes, size_t max_snapshots = 0,
-          uint64_t max_charged_bytes = 0)
+          uint64_t max_charged_bytes = 0, Backing* backing = nullptr)
         : gt_(granule_tokens), gb_(granule_bytes), max_snap_(max_snapshots),
-          max_bytes_(max_charged_bytes) {}
+          max_bytes_(max_charged_bytes), backing_(backing) {}
+
+    // Attach/replace the backing only while no chunk is live (handles must not move).
+    bool set_backing(Backing* b) {
+        if (chunks_.size() != 0 && b != backing_) return false;
+        backing_ = b;
+        return true;
+    }
+    uint64_t handle_of_chunk(uint64_t chunk_id) const {
+        auto it = chunks_.find(chunk_id);
+        return it == chunks_.end() ? 0 : it->second.handle;
+    }
 
     void set_prefill_model(double ms_per_prefill_token, uint64_t replayable_tokens) {
         ms_per_tok_ = ms_per_prefill_token;
@@ -119,6 +143,18 @@ class Store {
         const uint64_t chunks_needed = (left_after + gt_ - 1) / gt_;
         if (max_bytes_ != 0 && charged_ + chunks_needed * gb_ > max_bytes_)
             return Result::fail(Err::OutOfMemory);
+        std::vector<uint64_t> handles;
+        if (backing_ != nullptr && chunks_needed > 0) {
+            handles.reserve(chunks_needed);
+            for (uint64_t i = 0; i < chunks_needed; ++i) {
+                uint64_t h = 0;
+                if (!backing_->allocate(gb_, it->second.cls, h)) {
+                    for (uint64_t prev : handles) backing_->release(prev);
+                    return Result::fail(Err::BackingFailed);
+                }
+                handles.push_back(h);
+            }
+        }
         uint64_t pos = it->second.tokens;
         uint64_t left = n_tokens;
         if (backfill > 0) {
@@ -138,6 +174,7 @@ class Store {
             c.cls = it->second.cls;
             c.refs = 1;
             c.used_tokens = take;
+            c.handle = backing_ != nullptr ? handles[i] : 0;
             chunks_.emplace(c.id, c);
             Span sp;
             sp.chunk = c.id;
@@ -315,6 +352,7 @@ class Store {
             const uint32_t got = r == refs.end() ? 0 : r->second;
             if (got != kv.second.refs) return false;
             if (kv.second.used_tokens > kv.second.granule_tokens) return false;
+            if (backing_ != nullptr && kv.second.handle == 0) return false;
             // snapshot spans are a prefix view of the session's tokens, so the chunk's
             // written tokens equal the maximum length any one view asks of it; a checked
             // full session span must not exceed written tokens.
@@ -351,15 +389,19 @@ class Store {
         --it->second.refs;
         if (it->second.refs == 0) {
             const uint64_t freed = it->second.bytes;
+            const uint64_t h = it->second.handle;
+            const bool had_backing = backing_ != nullptr && h != 0;
             charged_ -= freed;
             chunks_.erase(it);
             ++stats_.chunks_freed;
             stats_.bytes_freed += freed;
+            if (had_backing) backing_->release(h);
         }
     }
     uint64_t gt_, gb_;
     size_t max_snap_;
     uint64_t max_bytes_;
+    Backing* backing_ = nullptr;
     double ms_per_tok_ = 0.0;
     uint64_t replayable_ = 0;
     uint64_t next_id_ = 1;
