@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <atomic>
+#include <thread>
 
 using maya::ds4::mem::Entry;
 using maya::ds4::mem::Ledger;
@@ -118,6 +120,54 @@ int main() {
         g_evicted.clear();
         CHECK(T.yield_to_free(25, evict_all) == 25);
         CHECK(g_evicted.size() == 1 && g_evicted[0] == "b");
+    }
+    {   // claim_entry replacement: asks only the difference, never drops old on failure
+        Ledger L(100);
+        CHECK(L.add(mk("a", 60, State::Committed)));
+        // replace a 60 with 80: needs 20 more; free is 40 -> succeeds even though 80>free
+        auto c = L.claim_entry(mk("a", 80, State::Committed), evict_all);
+        CHECK(c.ok && L.totals().committed == 80 && L.free_bytes() == 20);
+        // replace a 80 with 30: frees space
+        c = L.claim_entry(mk("a", 30, State::Committed), evict_all);
+        CHECK(c.ok && L.totals().committed == 30 && L.free_bytes() == 70);
+        // replace a 30 with 90: needs 60 more, free 70 -> succeeds (old not double-counted)
+        c = L.claim_entry(mk("a", 90, State::Committed), evict_all);
+        CHECK(c.ok && L.totals().committed == 90 && L.free_bytes() == 10);
+        // fill the last 10 with a cache entry; replacing a 90 with 95 needs 5, so b is evicted
+        CHECK(L.add(mk("b", 10, State::Cache, 1.0)));
+        g_evicted.clear();
+        c = L.claim_entry(mk("a", 95, State::Committed), evict_all);
+        CHECK(c.ok && c.freed == 10 && L.totals().committed == 95 && g_evicted.size() == 1);
+        CHECK(L.free_bytes() == 5);
+        // impossible replacement: old 120 stays, a concurrent claim took the room
+        Ledger T(100);
+        CHECK(T.add(mk("a", 50, State::Committed)));
+        // claim another 50 first -> full
+        CHECK(T.claim_entry(mk("x", 50, State::Committed), evict_none).ok);
+        auto before = T.totals();
+        auto before_s = T.stats();
+        c = T.claim_entry(mk("a", 60, State::Committed), evict_none);  // needs 10 more, none free
+        CHECK(!c.ok && T.totals().committed == before.committed && T.stats().claims == before_s.claims + 1 &&
+              T.stats().claim_failures == before_s.claim_failures + 1);
+        CHECK(T.snapshot().size() == 2);  // old a intact, x intact
+        // stats on invalid entry too
+        auto s1 = T.stats();
+        CHECK(!T.claim_entry(mk("", 0, State::Committed), evict_none).ok);
+        CHECK(T.stats().claims == s1.claims + 1 && T.stats().claim_failures == s1.claim_failures + 1);
+    }
+    {   // concurrent claim_entry of the last room: exactly one wins, ledger stays consistent
+        Ledger C(100);
+        std::atomic<int> won{0};
+        std::thread t1([&] {
+            if (C.claim_entry(mk("t1", 80, State::Committed), evict_none).ok) ++won;
+        });
+        std::thread t2([&] {
+            if (C.claim_entry(mk("t2", 80, State::Committed), evict_none).ok) ++won;
+        });
+        t1.join(); t2.join();
+        CHECK(won.load() == 1);
+        CHECK(C.totals().used() == 80);
+        CHECK(C.stats().claims == 2 && C.stats().claim_failures == 1);
     }
     std::puts("ds4_mem_ledger_test: ALL OK");
     return 0;

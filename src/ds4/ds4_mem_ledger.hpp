@@ -5,6 +5,8 @@
 // States: Committed (active request bytes/state), Reserve (in-flight growth the cache must
 // not take), Cache (evictable; the owner gives value_per_byte/priority), Unknown (cannot
 // be accounted exactly: driver/workspace/page-cache estimates).
+// claim() is advisory (it returns ok without holding room; a concurrent thread can take
+// the room at once) - use claim_entry() for a real allocation (it holds a Committed grant).
 // A claim checks free room first; if short, Cache entries are offered to the owner's
 // callback in ascending (value_per_byte, priority, id) order.  Callbacks free only their
 // own cache and return bytes actually freed; they must not call this ledger.  The ledger
@@ -149,38 +151,58 @@ class Ledger {
 
     // Claim and reserve one entry atomically (the ledger holds it as Committed until the owner
     // erases or changes its state).  Used before an allocation: the entry is the room grant.
+    // Replacing an existing id asks room only for the byte difference and never removes the
+    // old entry until the replacement is validated and committed.
     Claim claim_entry(Entry e, EvictFn evict) {
         Claim out;
         out.need = e.bytes;
-        if (e.bytes == 0 || e.id.empty()) {
-            out.reason = "empty entry";
-            return out;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++stats_.claims;
         }
-        Claim room = make_room(e.bytes, evict);
+        auto fail = [&](const char* why) {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++stats_.claim_failures;
+            out.reason = why;
+            return out;
+        };
+        if (e.bytes == 0 || e.id.empty()) return fail("empty entry");
+        uint64_t old_bytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = entries_.find(e.id);
+            if (it != entries_.end()) old_bytes = it->second.bytes;
+        }
+        const uint64_t need_extra = e.bytes > old_bytes ? e.bytes - old_bytes : 0;
+        Claim room = make_room(need_extra, evict);
         out.freed = room.freed;
         if (!room.ok) {
             out.conservative = room.conservative;
             out.available = room.available;
             out.reason = room.reason;
+            std::lock_guard<std::mutex> lk(mu_);
+            ++stats_.claim_failures;
             return out;
         }
         std::lock_guard<std::mutex> lk(mu_);
         auto it = entries_.find(e.id);
-        if (it != entries_.end()) {
-            totals_.sub(it->second);
-            entries_.erase(it);
-        }
-        if (capacity_ != 0 && totals_.used() + e.bytes > capacity_) {
+        const uint64_t cur_old = it == entries_.end() ? 0 : it->second.bytes;
+        const uint64_t used_without = totals_.used() - cur_old;
+        if (capacity_ != 0 && used_without + e.bytes > capacity_) {
+            ++stats_.claim_failures;
             out.available = free_locked();
             out.reason = "room taken before the grant";
             return out;
+        }
+        if (it != entries_.end()) {
+            totals_.sub(it->second);
+            entries_.erase(it);
         }
         totals_.add(e);
         entries_.emplace(e.id, std::move(e));
         out.ok = true;
         out.available = free_locked();
         out.reason = "granted";
-        ++stats_.claims;
         return out;
     }
 
