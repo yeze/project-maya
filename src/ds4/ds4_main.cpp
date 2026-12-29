@@ -133,7 +133,7 @@ void usage() {
     std::fprintf(stderr,
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--no-expert-cache] [--repeatable] [--verbose]\n"
-                 "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none] [--dspark-conf F]\n"
+                 "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-conf F]\n"
                  "           [--suffix-draft N]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto] [--experts N (lossy: the router's top N)]\n"
                  "           [--parallel N (--serve: N conversations at once)]\n"
@@ -4637,6 +4637,7 @@ int main(int argc, char** argv) {
     bool spec = true;
     bool dspark_conf_set = false;
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
+    bool dspark_auto_asked = false; // (--dspark auto: the pair is read from the pack's structure; no blocks = no drafting)
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
     unsigned long long cli_seed = 1;
     int part_port = 0;
@@ -4686,8 +4687,9 @@ int main(int argc, char** argv) {
         else if (a == "--dspark") {
             const std::string v = val("--dspark");
             spec = v != "off";
-            o.dspark = v != "none";   // none: not even loaded
+            o.dspark = v != "none";   // none: not even loaded (auto: loaded when the pack has the blocks)
             dspark_on_asked = v == "on";
+            dspark_auto_asked = v == "auto";
             dspark_set = true;
         } else if (a == "--dspark-conf") { o.dspark_conf = (float) num("--dspark-conf", 0, 1, false); dspark_conf_set = true; }
         else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val("--suffix-draft").c_str()));
@@ -4905,6 +4907,10 @@ int main(int argc, char** argv) {
     if (dspark_on_asked && !o.vision_only && !m.has_drafter())
         std::fprintf(stderr, "maya-ds4: warning: --dspark on, but this pack has no DSpark drafter blocks (mtp.* tensors): "
                              "decoding with prompt lookup only (no drafter)\n");
+    if (dspark_auto_asked && !o.vision_only)
+        std::fprintf(stderr, "maya-ds4: --dspark auto: %s\n", m.has_drafter()
+                     ? "DSpark blocks present - drafting with DSpark (pair deepseek=dspark)"
+                     : "no DSpark drafter blocks in this pack - no speculative drafting (pair deepseek=none)");
     std::unique_ptr<Lookup> lk;   // (prompt lookup beside DSpark, or alone: one policy over every request of this run)
     if (suffix_draft > 0)
         lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096);

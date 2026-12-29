@@ -403,6 +403,49 @@ def ds4_has_drafter(cfg: dict) -> bool:
         return False
 
 
+# The structural drafter pairing table (item 145): a model family's drafter is chosen from what
+# its pack holds, never from a runtime measurement.  `accept_rate_ref` is a documented reference
+# only (None: not measured yet - no promise until the floor report / a calibration fills it).
+DRAFTER_PAIRS = {
+    "deepseek": {"drafter": "dspark", "otherwise": "none",
+                 "needs": "DSpark blocks (mtp.0.attn.* in tensors.txt) and dspark_block_size > 0 in ds4.txt",
+                 "accept_rate_ref": None},
+    "minimax": {"drafter": "dspark", "otherwise": "none",
+                "needs": "dspark.num_hidden_layers in mm3.txt", "accept_rate_ref": None},
+}
+
+
+def ds4_dspark_structure(cfg: dict) -> bool:
+    """The DeepSeek pack's DSpark structure as the engine reads it: dspark_block_size > 0 in ds4.txt
+    and the drafter's first block tensors (mtp.0.attn.wq_a.*) indexed in tensors.txt."""
+    pack = pack_of(cfg)
+    try:
+        ds4 = {}
+        for line in (pack / "ds4.txt").read_text(encoding="utf-8", errors="replace").splitlines():
+            p = line.split(None, 1)
+            if len(p) == 2:
+                ds4[p[0]] = p[1].strip()
+        block = _int(ds4.get("dspark_block_size"))
+        if block is None or block <= 0:
+            return False
+        with (pack / "tensors.txt").open(encoding="utf-8", errors="replace") as f:
+            return any(line.startswith("t mtp.0.attn.wq_a.") for line in f)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def dspark_auto(cfg: dict) -> str:
+    """`--dspark auto`: the paired drafter from the pack's structure ('dspark' or 'none'); a family
+    without a paired drafter (or a pack without its structure) gets 'none' - no speculation."""
+    fam = family(cfg)
+    row = DRAFTER_PAIRS.get(fam)
+    if not row:
+        return "none"
+    ok = ds4_dspark_structure(cfg) if fam == "deepseek" else \
+        mm3_pack_has(cfg, "dspark.num_hidden_layers") if fam == "minimax" else False
+    return row["drafter"] if ok else row["otherwise"]
+
+
 def ds4_has_vision(cfg: dict) -> bool:
     pack = pack_of(cfg)
     try:
@@ -801,7 +844,8 @@ def settings_of(cfg: dict) -> dict:
         vision, kvs = flag(args, "--vision"), flag(args, "--kv-streaming")
         out.update(images=vision == "on" or (vision is None and mm3_pack_has(cfg, "vision.hidden_size")),
                    parallel=_int(flag(args, "--parallel"), 1),
-                   draft="dspark" if flag(args, "--dspark", "off") not in ("off", "none") else "none",
+                   draft=dspark_auto(cfg) if flag(args, "--dspark") == "auto"
+                   else "dspark" if flag(args, "--dspark", "off") not in ("off", "none") else "none",
                    tp=_int(flag(args, "--tp"), 0), kv_cache=flag(args, "--kv-cache", "int8"),
                    kv_streaming=kvs == "on" or (kvs is None and _int(flag(args, "--kv-resident"), 0) > 0),
                    kv_resident=_int(flag(args, "--kv-resident")), cpu_threads=_int(flag(args, "--cpu-threads")),
@@ -861,7 +905,8 @@ def settings_of(cfg: dict) -> dict:
         dspark = flag(args, "--dspark")
         out.update(images=flag(args, "--vision") != "off",
                    reserve_mib=_int(flag(args, "--reserve-mib")), parallel=_int(flag(args, "--parallel"), 1),
-                   draft="none" if dspark == "none" or (dspark is None and not ds4_has_drafter(cfg)) else "dspark",
+                   draft=dspark_auto(cfg) if dspark == "auto"
+                   else "none" if dspark == "none" or (dspark is None and not ds4_has_drafter(cfg)) else "dspark",
                    tp=_int(flag(args, "--tp"), 2), mmap=flag(args, "--mmap-experts", "auto"),   # (2: the engine's own)
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    # (--suffix-draft: the prompt lookup's shortest match, 3 by the engine; 0 off)
@@ -1354,7 +1399,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no DSpark drafter" if s.get("draft") == "dspark"
                              else "Drafting: DSpark or none")
-        if s["draft"] == "dspark" or "--dspark" in args:
+        keep_auto = flag(cfg.get("args") or [], "--dspark") == "auto" and s.get("draft") == dspark_auto(cfg)
+        if not keep_auto and (s["draft"] == "dspark" or "--dspark" in args):
             args = set_flag(args, "--dspark", "on" if s["draft"] == "dspark" else "off")
         if s.get("images") and not can["images"]:
             raise ValueError("Images: this pack has no vision tower")
@@ -1392,8 +1438,10 @@ def apply(cfg: dict, settings: dict) -> dict:
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no DSpark drafter" if s.get("draft") == "dspark"
                              else "Drafting: DSpark or none")
-        args = set_flag(args, "--dspark", "on" if s["draft"] == "dspark" else "none") \
-            if ds4_has_drafter(cfg) or "--dspark" in args else args
+        keep_auto = flag(cfg.get("args") or [], "--dspark") == "auto" and s.get("draft") == dspark_auto(cfg)
+        if not keep_auto:
+            args = set_flag(args, "--dspark", "on" if s["draft"] == "dspark" else "none") \
+                if ds4_has_drafter(cfg) or "--dspark" in args else args
         if s.get("images"):
             if not can["images"]:
                 raise ValueError("Images: this pack has no vision tower")

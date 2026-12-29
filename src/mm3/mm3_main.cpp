@@ -1650,7 +1650,7 @@ int usage() {
                  "                [--vision on|off] [--vision-gpu I] [--images FILE] [--layer-split auto|L,L,...]\n"
                  "                [--tp 1|2|4] [--cache-gb X] [--kv-cache F|K,V (bf16 int8 fp8 fp4; default int8)]\n"
                  "                [--kv-rot on|off] [--kv-streaming on|off] [--expert-profile FILE]\n"
-                 "                [--score REF [--write-ref OUT]] [--cpu-threads N] [--dspark on|off]\n"
+                 "                [--score REF [--write-ref OUT]] [--cpu-threads N] [--dspark on|off|none|auto]\n"
                  "                [--kv-resident N] [--tp-chunk N] [--tp-ffn-rows N] [--dspark-cost X] [--suffix-draft N]\n"
                  "                [--prefill-gemm blas|hipblaslt|auto] [--prefill-tune FILE] [--no-prefill-tune]\n"
                  "                [--calibrate-prefill OUT.json [--ids @prompt]] [--calibrate-decode OUT.json] [--verbose]\n"
@@ -1686,6 +1686,7 @@ int main(int argc, char** argv) {
     std::string ids_arg, dump, profile_out, batch, eos_arg, images, enc_rgb, enc_size, enc_out, score_path, ref_out, learned;
     std::string calib_out, calib_dec;
     bool serve_mode = false;
+    bool dspark_auto_asked = false;   // (--dspark auto: the pair is read from the pack's structure)
     int kv_stream = -1;   // (--kv-streaming: -1 not given)
     int gen = 0, last = 1, ppl = 0, rows_steps = 0;
     float dspark_conf = 0.7f;   // the drafts' confidence floor: a round verifies the drafts before the first below it
@@ -1768,6 +1769,7 @@ int main(int argc, char** argv) {
         else if (a == "--dspark") {
             const std::string v = val();
             o.dspark = v != "off" && v != "none";
+            dspark_auto_asked = v == "auto";
         }
         else if (a == "--expert-profile") learned = val();
         else if (a == "--vision") {   // (on by default when the pack has the tower; --vision on: it must)
@@ -1935,6 +1937,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-mm3: %s\n", err.c_str());
         return 1;
     }
+    if (dspark_auto_asked)
+        std::fprintf(stderr, "maya-mm3: --dspark auto: %s\n", m.draft_block() > 0
+                     ? "DSpark tensors present - drafting with DSpark (pair minimax=dspark)"
+                     : "no DSpark drafter in this pack - no speculative drafting (pair minimax=none)");
     if (!calib_out.empty()) {
         for (const auto& l : m.info_lines()) std::fprintf(stderr, "  %s\n", l.c_str());
         return calibrate_prefill(m, ids_arg.empty() ? std::vector<int>{} : ids, calib_out);
