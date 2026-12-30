@@ -39,13 +39,24 @@ class VmmBackingT : public Backing {
         return true;
     }
 
+    // The share graph releases a chunk only when its last reference drops; the pool
+    // owner must have unmapped every slot view first (a VMM release with live mappings
+    // is refused: counted in release_blocked and the handle stays live).
     void release(uint64_t handle) override {
         auto it = chunks_.find(handle);
         if (it == chunks_.end()) return;
+        if (it->second.maps != 0) {
+            ++stats_.release_blocked;
+            return;
+        }
         NativeHandle nh = it->second.native;
         Api::release(dev_, nh);
         chunks_.erase(it);
         ++stats_.released;
+    }
+    bool all_views_unmapped(uint64_t handle) const {
+        auto it = chunks_.find(handle);
+        return it == chunks_.end() || it->second.maps == 0;
     }
 
     // Map the chunk's native handle at `va` (bytes = the granule bytes) and grant
@@ -93,7 +104,7 @@ class VmmBackingT : public Backing {
         return it == chunks_.end() ? 0 : static_cast<size_t>(it->second.maps);
     }
     struct Stats {
-        uint64_t created = 0, released = 0, create_failed = 0;
+        uint64_t created = 0, released = 0, create_failed = 0, release_blocked = 0;
         uint64_t mapped = 0, unmapped = 0, map_failed = 0, unmap_failed = 0;
     };
     Stats stats() const { return stats_; }

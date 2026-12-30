@@ -235,6 +235,17 @@ int main() {
         CHECK(T.append(ts.id, 8).err == Err::BackingFailed);
         CHECK(G.allocs == 1 && G.releases == 1);  // first handle released, no chunk leaked
         CHECK(T.charged_bytes() == 0 && T.session(ts.id)->tokens == 0 && T.consistent());
+        {   // allocate succeeding with handle 0 is refused (0 is the no-backing sentinel)
+            struct ZeroBacking : Backing {
+                bool allocate(uint64_t, ShareClass, uint64_t& h) override { h = 0; return true; }
+                void release(uint64_t) override {}
+            };
+            ZeroBacking Z;
+            Store W(4, 100, 0, 0, &Z);
+            auto ws = W.create_session(ShareClass::Ckv);
+            CHECK(W.append(ws.id, 4).err == Err::BackingFailed);
+            CHECK(W.charged_bytes() == 0 && W.session(ws.id)->tokens == 0 && W.consistent());
+        }
         // set_backing refuses while chunks are live; accepts on an empty store
         FakeBacking H;
         Store V(4, 100);
@@ -264,6 +275,10 @@ int main() {
         CHECK(FakeVmm::st.mapped[0] != FakeVmm::st.mapped[1]);
         CHECK(B.unmap_view(h0, 0x1000) && B.view_maps(h0) == 1 && FakeVmm::st.unmapped.size() == 1);
         CHECK(!B.unmap_view(999, 0x3000));
+        // a release with a live view is refused (the pool unmaps before the last release)
+        B.release(h0);
+        CHECK(B.stats().release_blocked == 1 && B.live(h0));
+        CHECK(B.unmap_view(h0, 0x2000) && B.all_views_unmapped(h0) && B.view_maps(h0) == 0);
         CHECK(S.release_session(s.id) && S.release_session(child.id));
         CHECK(FakeVmm::st.released.size() == 1);  // child's exclusive tail freed; shared prefix still held
         CHECK(S.release_snapshot(sn.id));

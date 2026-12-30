@@ -148,7 +148,10 @@ class Store {
             handles.reserve(chunks_needed);
             for (uint64_t i = 0; i < chunks_needed; ++i) {
                 uint64_t h = 0;
-                if (!backing_->allocate(gb_, it->second.cls, h)) {
+                if (!backing_->allocate(gb_, it->second.cls, h) || h == 0) {
+                    // (0 is the no-backing sentinel: a successful allocate must name a
+                    // handle; otherwise roll back the earlier handles and refuse)
+                    if (h != 0) backing_->release(h);
                     for (uint64_t prev : handles) backing_->release(prev);
                     return Result::fail(Err::BackingFailed);
                 }
