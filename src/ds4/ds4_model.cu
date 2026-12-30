@@ -38339,6 +38339,8 @@ unsigned Model::graphs_windows() const {
 }
 void Model::save_profile() const { p_->save_profile(); }
 const Stats& Model::stats() const {
+    // the prefetch book is thread-guarded and lives in the impl: pulling its counters into st here
+    // (a const method writing through p_) keeps every reader of st seeing one coherent snapshot
     p_->sync_prefetch_stats();
     return p_->st;
 }
