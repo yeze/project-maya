@@ -53,6 +53,14 @@ int main() {
         auto e = m.observe(0, s, {});
         CHECK(!e.valid && !e.util_high && !e.growth_fast);
     }
+    {   // negative/garbage cgroup counters are rejected, not turned into huge unsigned values
+        put(root / "neg" / "memory.current", "-1\n");
+        put(root / "neg" / "memory.max", "1000\n");
+        CHECK(!read_cgroup_sample((root / "neg").string()).valid);
+        put(root / "plus" / "memory.current", "+5\n");
+        put(root / "plus" / "memory.max", "1000\n");
+        CHECK(!read_cgroup_sample((root / "plus").string()).valid);
+    }
     {   // PSI text: some/full parsers, malformed tokens ignored
         auto p = parse_psi_text(
             "some avg10=12.50 avg60=3.25 avg300=0.12 total=1234\n"

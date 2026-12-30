@@ -53,6 +53,8 @@ inline bool read_uint_file(const std::string& path, uint64_t& out) {
     if (!f) return false;
     std::string s;
     if (!(f >> s)) return false;
+    if (s.empty() || s[0] == '-' || s[0] == '+') return false;  // (cgroup counts are unsigned digits)
+    for (char ch : s) if (ch < '0' || ch > '9') return false;
     try {
         size_t used = 0;
         unsigned long long v = std::stoull(s, &used, 10);
