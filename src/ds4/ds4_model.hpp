@@ -179,6 +179,12 @@ struct Stats {
     double lent_back_ms = 0.0;
     int64_t lend_kept = 0, lend_picks = 0;
     int64_t eg_ahead = 0;   // a prompt read in parts: Engram lookups of its next part's first chunk read ahead
+    // 137 predictive expert prefetch (MAYA_DS4_EXPERT_PREFETCH=1; opt-in; 0 while off):
+    // candidates enqueued, skipped as hot, refused when no slot; picks that found a prefetched entry /
+    // did not; produced marks; evictions of prefetched / produced entries.
+    int64_t prefetch_predicted = 0, prefetch_skipped_hot = 0, prefetch_crowded = 0;
+    int64_t prefetch_hits = 0, prefetch_misses = 0, prefetch_produced = 0;
+    int64_t prefetch_evicted_prefetched = 0, prefetch_evicted_produced = 0;
 };
 
 class Model {
