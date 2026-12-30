@@ -9,9 +9,11 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -185,7 +187,12 @@ inline void cal_put(const std::string& file, const std::string& key, const std::
         std::fclose(f);
     }
     if (!vals.empty()) keep += key + "\t" + vals + "\n";
-    const std::string tmp = file + ".tmp";
+    // A unique temp name per write (time + a sequence number): two writers on the same file never step on
+    // each other's temp file - the lock around the write is the caller's business, this keeps the rename safe
+    // even where an old caller still writes unlocked.
+    static std::atomic<unsigned> seq{0};
+    const std::string tmp = file + ".tmp." + std::to_string(std::time(nullptr)) + "." +
+                            std::to_string(seq.fetch_add(1));
     if (FILE* f = std::fopen(tmp.c_str(), "w")) {
         const bool ok = std::fputs(keep.c_str(), f) >= 0;
         if (std::fclose(f) == 0 && ok && replace(tmp, file)) return;
