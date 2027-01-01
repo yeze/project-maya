@@ -3077,9 +3077,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 int64_t free_max = best < 0 ? 0 : best_u;
                 if (!abl && !r.cold) {
                     size_t sl = 0;
-                    if (slot_max > 0 && slot_best(r.ids, rpics, 0, sl) != SIZE_MAX)
+                    if (slot_max > 0 && slot_best(r.ids, rpics, 0, abl, sl) != SIZE_MAX)
                         free_max = std::max(free_max, (int64_t) sl);
-                    const int pi = prefix_find(r.ids, rpics, 0);
+                    const int pi = prefix_find(r.ids, rpics, 0, abl);
                     if (pi >= 0) free_max = std::max(free_max, (int64_t) prefixes[(size_t) pi].tokens.size());
                 }
                 maya::ds4::SerialAsk ask;
