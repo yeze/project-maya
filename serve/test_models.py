@@ -254,6 +254,41 @@ class Settings(unittest.TestCase):
             M.apply(cfg, {"images": True})
         self.assertEqual(M.choices(M.read(ds4_cfg(self.d, "maya-x.json", drafter=False)))["draft"], ["none"])
 
+    def test_deepseek_dspark_auto_reads_the_pack_structure(self):
+        # (145: --dspark auto pairs the drafter from the pack's structure; no structure -> no speculation)
+        pack = self.d / "DS-AUTO" / "pack"
+        pack.mkdir(parents=True, exist_ok=True)
+        (pack / "tensors.txt").write_text("t blk.0.x\nt mtp.0.attn.wq_a.weight\n")
+        (pack / "ds4.txt").write_text("hidden 4096\ndspark_block_size 3\n")
+        args = ["--pack", str(pack), "--max-context", "65536", "--dspark", "auto"]
+        cfg = {"exe": "/b/maya-ds4", "args": args, "model_name": "deepseek-v4.1-flash", "gpu": [0]}
+        self.assertEqual(M.dspark_auto(cfg), "dspark")
+        self.assertEqual(M.settings_of(cfg)["draft"], "dspark")
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "dspark"})["args"], "--dspark"), "auto")   # (unchanged: stays auto)
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "none"})["args"], "--dspark"), "none")     # (explicit pick wins)
+        # (tensors without the geometry: auto is none)
+        (pack / "ds4.txt").write_text("hidden 4096\n")
+        self.assertEqual(M.dspark_auto(cfg), "none")
+        self.assertEqual(M.settings_of(cfg)["draft"], "none")
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "none"})["args"], "--dspark"), "auto")
+        # (no pack at all: none)
+        self.assertEqual(M.dspark_auto({"exe": "/b/maya-ds4", "args": ["--pack", "/nowhere"]}), "none")
+
+    def test_minimax_dspark_auto_reads_the_pack_structure(self):
+        cfg = {"exe": "/b/maya-mm3", "args": ["--pack", str(self.d / "MiniMax-M3.1-Flash-EXL3-3.5bpw" / "pack"),
+                                              "--max-context", "65536", "--dspark", "auto"],
+               "model_name": "minimax-m3.1-flash", "gpu": [0]}
+        M.read(mm3_cfg(self.d))
+        self.assertEqual(M.dspark_auto(cfg), "dspark")
+        self.assertEqual(M.settings_of(cfg)["draft"], "dspark")
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "dspark"})["args"], "--dspark"), "auto")
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "none"})["args"], "--dspark"), "off")
+        M.read(mm3_cfg(self.d, "maya-mm3-no-drafter.json", drafter=False))
+        cfg2 = {**cfg, "args": ["--pack", str(self.d / "MiniMax-M3.1-Flash-EXL3-3.5bpw" / "pack"),
+                                "--max-context", "65536", "--dspark", "auto"]}
+        self.assertEqual(M.dspark_auto(cfg2), "none")
+        self.assertEqual(M.settings_of(cfg2)["draft"], "none")
+
     def test_deepseek_fast_prompt_reading_is_an_opt_in_switch(self):
         from serve.server import child_env
         cfg = M.read(ds4_cfg(self.d))

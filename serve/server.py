@@ -10436,7 +10436,9 @@ def main() -> int:
         # (DeepSeek's engine drafts unless --dspark off / none - "none" does not even load the blocks - when the pack
         #  has them; MiniMax's says so itself, INFO dspark=)
         if models.family(cfg) == "deepseek":
-            svc.dspark = models.flag(args, "--dspark", "on") not in ("off", "none") and models.ds4_has_drafter(cfg)
+            want_dspark = models.flag(args, "--dspark", "on")
+            svc.dspark = (models.dspark_auto(cfg) == "dspark" if want_dspark == "auto"
+                          else want_dspark not in ("off", "none") and models.ds4_has_drafter(cfg))
             try:
                 svc.lookup = int(models.flag(args, "--suffix-draft", "3")) > 0
             except ValueError:
