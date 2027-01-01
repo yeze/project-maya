@@ -7902,6 +7902,15 @@ def parse_cors_origins(value) -> list[str]:
     return [o.strip().rstrip("/") for o in value]
 
 
+def whole_setting(value, what: str) -> int:
+    """An integer request setting: an int (never a bool) or a string of digits; a float is refused rather than
+    truncated (4096.9 silently became 4096, reloading the model with the same context)."""
+    if isinstance(value, bool) or not (isinstance(value, int) or
+                                       (isinstance(value, str) and re.fullmatch(r"\s*[+-]?\d+\s*", value))):
+        raise ValueError(f"{what}: a whole number is needed")
+    return int(value)
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -9068,9 +9077,9 @@ def make_handler(svc: Service):
                 return
             try:
                 req = json.loads(body or b"{}")
-                n = int(req.get("max_context")) if isinstance(req, dict) else 0
+                n = whole_setting(req.get("max_context"), "max_context") if isinstance(req, dict) else 0
                 reload = svc.set_context(n)
-            except (TypeError, ValueError) as e:
+            except (TypeError, ValueError, OverflowError) as e:   # (JSON 1e400: int(inf) overflows)
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, {"reload": reload})
@@ -9082,9 +9091,9 @@ def make_handler(svc: Service):
                 return
             try:
                 req = json.loads(body or b"{}")
-                n = int(req.get("port")) if isinstance(req, dict) else 0
+                n = whole_setting(req.get("port"), "port") if isinstance(req, dict) else 0
                 out = svc.set_port(n)
-            except (TypeError, ValueError, OSError) as e:
+            except (TypeError, ValueError, OverflowError, OSError) as e:   # (JSON 1e400: int(inf) overflows)
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, out)
@@ -9613,7 +9622,10 @@ def clean_shared_defaults(d) -> dict:
     for key, value in d.items():
         if value is None or value == "":
             continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        # (a JSON 1e400 parses to inf: int(inf) raises OverflowError, which is not a ValueError and escaped
+        #  the handler - check finite BEFORE any int(value) in the whole-number tests below)
+        number = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                  and (isinstance(value, int) or math.isfinite(value)))
         if key == "reasoning_effort":   # (kept by its own name: medium / xhigh are MiniMax's, GLM's High / Max else)
             if effort_level(value) is None:
                 raise ValueError(f"reasoning_effort: {EFFORT_WORDS}")
