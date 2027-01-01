@@ -1385,7 +1385,7 @@ static int glm_pack_generate(const Options& o) {
     // it does continue (slot_load) - chats, and an agent's side requests, that interleave no longer re-read each
     // other's prompts.  MAYA_GLM_SLOTS=<n> files (default 4, 0 off), for conversations of MAYA_GLM_SLOT_MIN tokens
     // or more (1024), in MAYA_GLM_SLOT_DIR (default <pack>/slots, emptied at start), at most MAYA_GLM_SLOT_GB on
-    // disk (16) and never below 8 GB free.  A conversation with pictures is set aside too: its slot keeps img_hash() of
+    // disk (16; 0: no byte cap, the count alone) and never below 8 GB free.  A conversation with pictures is set aside too: its slot keeps img_hash() of
     // them and is taken back only by a prompt with the same pictures at the same places.  Or the slots
     // live in RAM and nothing reaches the disk: MAYA_GLM_SLOT_RAM_GB (0, off) caps their bytes there - the states
     // are host buffers that die with the run, so SLOT_DIR, SLOT_GB (1) and the disk-space guard do not apply.
@@ -1599,7 +1599,8 @@ static int glm_pack_generate(const Options& o) {
                 slots[i].tokens.size() <= snap_tokens.size() &&
                 std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), snap_tokens.begin()))
                 slot_drop(i);
-        while (!slots.empty() && slots.size() >= (size_t) slot_max) slot_drop(slot_lru(SIZE_MAX));
+        // (the count cap is enforced after the save: a save that fails must not cost the kept
+        //  conversations their slots - the supersession above drops obsolete states whatever happens)
         if (slot_ram) {   // the conversation is parked in a host buffer; nothing touches the disk
             const auto t0 = std::chrono::steady_clock::now();
             std::string e;
@@ -1618,7 +1619,7 @@ static int glm_pack_generate(const Options& o) {
             uint64_t total = 0;
             for (const auto& s : slots) total += s.bytes;
             size_t evicted = 0;
-            while (slots.size() > 1 && total > slot_cap) {
+            while (slots.size() > 1 && (slots.size() > (size_t) slot_max || (slot_cap > 0 && total > slot_cap))) {
                 const size_t i = slot_lru(slots.size() - 1);
                 total -= slots[i].bytes;
                 slot_drop(i);
@@ -1660,7 +1661,7 @@ static int glm_pack_generate(const Options& o) {
         uint64_t total = 0;
         for (const auto& s : slots) total += s.bytes;
         size_t evicted = 0;
-        while (slots.size() > 1 && total > slot_cap) {
+        while (slots.size() > 1 && (slots.size() > (size_t) slot_max || (slot_cap > 0 && total > slot_cap))) {
             const size_t i = slot_lru(slots.size() - 1);
             total -= slots[i].bytes;
             slot_drop(i);
