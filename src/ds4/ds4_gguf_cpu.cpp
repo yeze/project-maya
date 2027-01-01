@@ -1,5 +1,6 @@
 // src/ds4/ds4_gguf_cpu.cpp - a GGUF's MXFP4 experts on the CPU lane (see ds4_gguf_cpu.hpp).
 #include "ds4_gguf_cpu.hpp"
+#include "ds4_cal_store.hpp"
 #include "ds4_fma_ro.hpp"
 #include "ds4_mx_fma.hpp"
 
@@ -315,7 +316,41 @@ int pick_tier() {
     // On pre-AVX2 CPUs measure scalar too instead of assuming SSSE3 / AVX1 always win.
     if (!cpu().avx2) cand.insert(cand.begin(), kMxScalar);
     if (cand.size() == 1) return cand[0];
-    return measure_tier(cand);
+    // The measured choice is kept from an earlier start (cal-store: same engine version, same CPU - the file is
+    // the store's default directory, or DS4_MX_CAL / DS4_CAL; "none" measures as before, DS4_CAL_FORCE=1 measures
+    // again this start).  An A/B that wants the measurement fresh deletes the row (or the file); one that wants
+    // both arms the same just lets them share it.  A row kept under a loaded machine (load1 > 50) is that hour
+    // kept forever, so a start that measures over one does not keep the answer - it says so in the report.
+    std::string mf = cal::store_file("mx-tier.txt");
+    if (const char* e = std::getenv("DS4_MX_CAL")) mf = std::string(e) == "none" ? std::string() : e;
+    const Cpu& c = cpu();   // (the choice depends on the CPU's capabilities, not its name: same bits, same tier)
+    const std::string hw = std::string("cpu=") + (c.avx512 ? "avx512" : c.avx2 ? "avx2" : "sse") +
+        (c.vnni512 ? "+vnni512" : c.vnni256 ? "+vnni256" : "");
+    const std::string scope = cal::scope("bin=" + cal::binary_fingerprint() + " " + hw);
+    if (!mf.empty() && !cal::forced()) {
+        const std::string kept = cal::get(mf, "mx-tier", scope);
+        if (!kept.empty()) {
+            const std::string tier = kept.substr(0, kept.find(' '));   // ("avx512vnni load=1.2": the tier first)
+            for (int t = 0; t < kMxTiers; ++t)
+                if (mx_tier_name(t) == tier && mx_tier_ok(t)) {
+                    g_tier_report = "kept from " + mf + " (" + kept + ", " + scope + ")";
+                    return t;
+                }
+        }
+    }
+    const int t = measure_tier(cand);
+    if (!mf.empty() && cal::load_quiet()) {
+        char load[32];
+        std::snprintf(load, sizeof load, " load=%.2f", cal::load1());
+        if (!cal::put_locked(mf, "mx-tier", scope, std::string(mx_tier_name(t)) + load))
+            g_tier_report = std::string(mx_tier_name(t)) + " (measured; not kept - no lock on " + mf + ")";
+        else
+            g_tier_report = std::string(mx_tier_name(t)) + " (measured; kept to " + mf + load + ")";
+    } else {
+        g_tier_report = std::string(mx_tier_name(t)) + " (measured; not kept - load " +
+                        std::to_string(cal::load1()) + ")";
+    }
+    return t;
 }
 int measure_tier(const std::vector<int>& cand) {
     constexpr int K = 5120, R = 64, NT = 4;

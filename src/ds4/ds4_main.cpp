@@ -30,6 +30,7 @@
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
+#include "ds4_cal_store.hpp"   // (the kept calibration rows: the default directory, set at boot below)
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
@@ -5208,6 +5209,36 @@ int main(int argc, char** argv) {
     if (graphs_check > 0) setenv("DS4_CACHE_MARGIN", "1e9", 1);
 #endif
     maya::ds4::Model m;
+    // The calibration store's default directory (138): the pack's cal-cache/ - GPFS, it survives a pod reset -
+    // or, where the pack is read-only, a cal-cache/ beside the engine binary (a writable neighbor; never /tmp,
+    // the 5 o'clock reset empties it).  With neither writable the rows are simply not kept (measure as before).
+    {
+        const auto probe = [](const std::filesystem::path& d) {
+            std::error_code ec;
+            std::filesystem::create_directories(d, ec);
+            const std::filesystem::path touch = d / ".write-probe";
+            if (FILE* f = std::fopen(touch.string().c_str(), "w")) {
+                std::fclose(f);
+                std::filesystem::remove(touch, ec);
+                return true;
+            }
+            return false;
+        };
+        std::filesystem::path cd = std::filesystem::path(o.pack) / "cal-cache";
+        if (!probe(cd)) {
+            std::error_code ec;
+            std::filesystem::path exe_dir = std::filesystem::read_symlink("/proc/self/exe", ec);
+            if (!ec) cd = exe_dir.parent_path() / "cal-cache";
+            cd = probe(cd) ? cd : std::filesystem::path();
+        }
+        if (!cd.empty()) {
+            maya::ds4::cal::set_default_dir(cd.string());
+            if (o.verbose)
+                std::fprintf(stderr, "ds4: calibration rows kept in %s\n", cd.string().c_str());
+        } else if (o.verbose) {
+            std::fprintf(stderr, "ds4: calibration rows not kept (no writable cal-cache directory)\n");
+        }
+    }
     std::string err;
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
     if (!m.load(o, err)) {
