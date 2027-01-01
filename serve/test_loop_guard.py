@@ -2128,6 +2128,55 @@ class HarnessRemindersAcrossTurns(unittest.TestCase):
                     msgs5, _, _ = openai_to_messages(self._openai_req(LG.TOOL_BLOCK, inj), **kwargs)
                     self.assertEqual(len(LG.tool_blocked(msgs5)), 1)
 
+    def test_unclosed_harness_tags_are_stripped_in_linear_time(self):
+        import time
+        strip = LG._strip_harness_notes
+        # an opening tag with no closing tag stays; one with a closing tag removes the whole element, case-insensitively
+        self.assertEqual(strip("<system-reminder> text <system-reminder>"), "<system-reminder> text <system-reminder>")
+        self.assertEqual(strip("a <System-Reminder x> keep? </SYSTEM-REMINDER> b"), "a  b")
+        # the first closing tag after an opening tag ends the element (an inner, nested opening tag and all is removed)
+        self.assertEqual(strip("<system-reminder> <system-reminder> x </system-reminder> y"), " y")
+        # a tag is only removed by its own closing tag
+        self.assertEqual(strip("<system-reminder> <environment_details></environment_details>"), "<system-reminder> ")
+        # characters whose str.lower() changes length (U+0130 İ) must not shift the element's bounds
+        self.assertEqual(strip("İ <system-reminder>keep</system-reminder> tail"), "İ  tail")
+        self.assertEqual(strip("İİ <system-reminder>keep</system-reminder> tail"), "İİ  tail")
+        self.assertEqual(strip("aİb<system-reminder>a</system-reminder>c"), "aİbc")
+        self.assertEqual(strip("<system-reminder>İ</system-reminder> tail"), " tail")
+        # a long text of unclosed tags is not rescanned at every tag (it used to take ~8 s here, quadratic)
+        s = "<system-reminder>" * 8000
+        t = time.monotonic()
+        self.assertEqual(strip(s), s)
+        self.assertLess(time.monotonic() - t, 1.0)
+
+    def test_a_warning_shaped_user_message_keeps_the_users_text(self):
+        # a real user message that starts with the harness warning's header and goes on in the user's words: the
+        # warning regex's `.*?\Z` arm used to swallow everything after the header, so the turn read as harness
+        # only (tool_repeat kept answering it as a tool result, the user's words ignored)
+        text = ("Repeated tool call detected:\n- tool: pwsh\n- consecutive_calls: 2\n"
+                "Actually stop calling the tool and tell me what you found.")
+        self.assertEqual(LG._strip_harness_notes(text),
+                         "Actually stop calling the tool and tell me what you found.")
+        self.assertFalse(LG._harness_msg({"role": "user", "content": text}))
+
+    def test_a_reminder_beside_a_picture_is_still_the_users_turn(self):
+        # a user turn that carries a picture (any non-text part) is the user speaking even when its text is only a
+        # harness reminder: the strip must not classify the whole turn as a harness note (it hid the user's turn,
+        # so tool_repeat kept answering the old tool result)
+        pic_text = [{"type": "text", "text": "<system-reminder>hook context</system-reminder>"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        self.assertFalse(LG._harness_msg({"role": "user", "content": pic_text}))
+        self.assertTrue(LG._harness_msg({"role": "user", "content": [pic_text[0]]}))
+        self.assertFalse(LG._harness_msg({"role": "user", "content": "", "content_blocks": pic_text}))
+        msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
+        for i in range(3):
+            msgs.append({"role": "assistant", "content": "",
+                         "tool_calls": [{"id": f"c{i}", "type": "function",
+                                         "function": {"name": "pwsh", "arguments": '{"command":"ls"}'}}]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "a.csv"})
+        msgs.append({"role": "user", "content": pic_text})
+        self.assertIsNone(LG.tool_repeat(msgs))        # the user spoke: no repeat note for this turn
+
     def test_deepseek_latest_reminder_keeps_tail_position_when_noted(self):
         from pathlib import Path
         from serve.frontend import openai_to_messages
