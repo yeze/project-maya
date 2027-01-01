@@ -2855,7 +2855,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         };
         const auto release = [&](const Act& a) {   // (its conversation free for the next request)
-            m.kv_pool_set_state(a.seq, false, false);
+            m.kv_pool_set_state(a.seq, false, false, now_ms());   // (the pool's idle clock starts at its last activity)
             seq_rid[(size_t) a.seq] = -1;
             seq_used[(size_t) a.seq] = ++use_clock;
             in.forget(a.r.rid);
@@ -2912,7 +2912,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto start_answer = [&](Act& a) {
             prompt_end(a.P);
             a.reading = false;
-            m.kv_pool_set_state(a.seq, true, false);
+            m.kv_pool_set_state(a.seq, true, false, now_ms());
             serial_wake = true;   // (a held line waited for this prompt's read, not for the answer)
             a.t1 = now_ms();
             a.sd = m.stats();
@@ -3115,7 +3115,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             a->seq = best;
             a->reading = true;
-            m.kv_pool_set_state(best, true, true);
+            m.kv_pool_set_state(best, true, true, now_ms());
             a->ablated = m.ablating();   // (prompt_begin set it to this request's)
             a->pics = pic_keys(a->P.pics);
             // (arrival reads a prompt whole, unless an answer is running: it then writes tokens between the pieces)
@@ -3124,7 +3124,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if ((!read_pieces && !answering_now) || !a->P.pics.empty()) {
                 read_turn(*a, r.ids.size(), false);
                 if (a->ended) {
-                    m.kv_pool_set_state(best, false, false);
+                    m.kv_pool_set_state(best, false, false, now_ms());
                     in.forget(rid);
                     end_if_broken();
                     return true;

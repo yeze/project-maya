@@ -20,6 +20,17 @@ struct Lease {
     bool busy = false;     // a step/prefill window in flight
     bool prefill = false;  // prefill/admission phase (the only preemptable state)
     uint64_t tick = 0;     // LRU stamp (last touch)
+    double last_active_ms = 0.0;  // monotonic ms of the last request activity on its conversation slot
+};
+
+// What an explicit idle-KV yield freed (the memory ledger's pressure ladder calls it).
+// ok is true when at least need_chunks were freed; reason says why otherwise.
+struct IdleYield {
+    bool ok = false;
+    uint64_t need_chunks = 0;
+    uint64_t freed_chunks = 0;
+    uint64_t freed_tokens = 0;
+    const char* reason = "not_init";
 };
 
 struct Metrics {
@@ -100,11 +111,13 @@ class Pool {
 
     // Grow `id` to cover need_tokens. First tries free granules, then shrinks idle leases,
     // then preempts busy prefill leases (LRU; never an already-decoding lease). `false` means
-    // the caller must queue or answer 503 kv_pool_full.
-    bool ensure(int id, uint64_t need_tokens) {
+    // the caller must queue or answer 503 kv_pool_full. now_ms is the caller's monotonic stamp
+    // (0: no stamp); min_idle_ms > 0 limits the idle leases reclaimed to those idle that long.
+    bool ensure(int id, uint64_t need_tokens, double now_ms = 0.0, double min_idle_ms = 0.0) {
         Lease* l = find(id);
         if (l == nullptr) return false;
         l->tick = ++tick_;
+        if (now_ms > 0.0) l->last_active_ms = now_ms;
         const uint64_t want = chunks_for(need_tokens);
         if (want <= l->chunks) {
             if (need_tokens > l->tokens) l->tokens = need_tokens;
@@ -120,7 +133,7 @@ class Pool {
             return true;
         }
         pressure_events_++;
-        reclaim_idle(need);
+        reclaim_idle(need, now_ms, min_idle_ms);
         if (free_chunks_ >= need) {
             grant(*l, want, need_tokens);
             return true;
@@ -152,42 +165,59 @@ class Pool {
     // needs the room (so a repeated prompt still finds its prefix in KV).  this reclaims a lease to
     // a single granule (its cached conversation is dropped); reclaiming only part of a lease is a
     // later refinement.
-    uint64_t reclaim_idle(uint64_t need_chunks) {
+    uint64_t reclaim_idle(uint64_t need_chunks, double now_ms = 0.0, double min_idle_ms = 0.0) {
         uint64_t freed = 0;
         std::vector<Lease*> idle;
         for (Lease& l : leases_)
-            if (!l.busy && l.chunks > 1) idle.push_back(&l);
+            if (idle_eligible(l, now_ms, min_idle_ms)) idle.push_back(&l);
         std::sort(idle.begin(), idle.end(), [](const Lease* a, const Lease* b) { return a->tick < b->tick; });
         for (Lease* l : idle) {
-            const uint64_t give = l->chunks - 1;
-            l->chunks = 1;
-            l->tokens = granule_;
-            used_chunks_ -= give;
-            free_chunks_ += give;
-            freed += give;
-            shrinks_++;
+            freed += shrink_one(*l);
             if (freed >= need_chunks) break;
         }
         return freed;
     }
 
-    // Shrink every idle lease to one granule. Returns the granules freed.  The engine shrinks
+    // Shrink idle leases to one granule. Returns the granules freed.  The engine shrinks
     // through reclaim_idle() when the pool is under pressure, and through this when the card
     // itself runs out (kv_pool_ensure's remap retry); tests/ds4_kv_pool_test.cpp checks the
-    // shrink arithmetic with it too.
-    uint64_t shrink_idle() {
+    // shrink arithmetic with it too. min_idle_ms filters like reclaim_idle (0: every idle lease).
+    uint64_t shrink_idle(double now_ms = 0.0, double min_idle_ms = 0.0) {
         uint64_t freed = 0;
+        for (Lease& l : leases_)
+            if (idle_eligible(l, now_ms, min_idle_ms)) freed += shrink_one(l);
+        return freed;
+    }
+
+    // Explicit idle-KV yield for a memory-pressure ladder (issue 141's step 2): shrink eligible idle
+    // leases least recently touched first until need_chunks are free. It never touches a busy lease
+    // and never blocks. min_idle_ms = 0 reclaims any idle lease (the pre-139 reclaim semantics);
+    // > 0 protects conversations active less than that long ago.
+    IdleYield idle_kv_yield(uint64_t need_chunks, double now_ms = 0.0, double min_idle_ms = 0.0) {
+        IdleYield r;
+        r.need_chunks = need_chunks;
+        if (!inited_) { r.reason = "not_init"; return r; }
+        if (need_chunks == 0) { r.ok = true; r.reason = "nothing_needed"; return r; }
+        std::vector<Lease*> idle;
+        bool young = false;
         for (Lease& l : leases_) {
             if (l.busy || l.chunks <= 1) continue;
-            const uint64_t give = l.chunks - 1;
-            l.chunks = 1;
-            l.tokens = granule_;
-            used_chunks_ -= give;
-            free_chunks_ += give;
-            freed += give;
-            shrinks_++;
+            if (idle_eligible(l, now_ms, min_idle_ms)) idle.push_back(&l);
+            else young = true;
         }
-        return freed;
+        if (idle.empty()) {
+            r.reason = young ? "no_lease_idle_enough" : "no_idle_lease";
+            return r;
+        }
+        std::sort(idle.begin(), idle.end(), [](const Lease* a, const Lease* b) { return a->tick < b->tick; });
+        for (Lease* l : idle) {
+            r.freed_chunks += shrink_one(*l);
+            if (r.freed_chunks >= need_chunks) break;
+        }
+        r.freed_tokens = r.freed_chunks * granule_;
+        r.ok = r.freed_chunks >= need_chunks;
+        r.reason = r.ok ? "enough" : "short";
+        return r;
     }
 
     void release(int id) {
@@ -200,8 +230,11 @@ class Pool {
             }
     }
 
-    void set_busy(int id, bool busy) {
-        if (Lease* l = find(id)) l->busy = busy;
+    void set_busy(int id, bool busy, double now_ms = 0.0) {
+        if (Lease* l = find(id)) {
+            l->busy = busy;
+            if (now_ms > 0.0) l->last_active_ms = now_ms;
+        }
     }
     void set_prefill(int id, bool prefill) {
         if (Lease* l = find(id)) l->prefill = prefill;
@@ -211,6 +244,21 @@ class Pool {
 
   private:
     uint64_t chunks_for(uint64_t tokens) const { return std::max<uint64_t>(1, (tokens + granule_ - 1) / granule_); }
+    bool idle_eligible(const Lease& l, double now_ms, double min_idle_ms) const {
+        if (l.busy || l.chunks <= 1) return false;
+        if (min_idle_ms <= 0.0) return true;   // the switch is off: every idle lease can go (as before)
+        if (now_ms <= 0.0 || l.last_active_ms <= 0.0 || now_ms < l.last_active_ms) return false;
+        return now_ms - l.last_active_ms >= min_idle_ms;
+    }
+    uint64_t shrink_one(Lease& l) {
+        const uint64_t give = l.chunks - 1;
+        l.chunks = 1;
+        l.tokens = granule_;
+        used_chunks_ -= give;
+        free_chunks_ += give;
+        shrinks_++;
+        return give;
+    }
     void grant(Lease& l, uint64_t want, uint64_t need_tokens) {
         const uint64_t need = want - l.chunks;
         l.chunks = want;
