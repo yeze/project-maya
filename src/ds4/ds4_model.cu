@@ -2250,7 +2250,23 @@ struct Model::Impl {
     // rule exact); DS4_DSPARK_MAX=n: at most n drafts a round; DS4_DSPARK_DUMP=file: the drafter's inputs and outputs
     // (tools/ds4/dspark_ref.py checks them against DeepSeek's checkpoint)
     bool sample_drafts = std::getenv("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(std::getenv("DS4_DSPARK_SAMPLE")) != 0;
-    float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
+    // DS4_DSPARK_QTEMP=f / MAYA_DS4_DSPARK_QTEMP=f / MAYA_DS4_DRAFT_TSCALE=f (alias): sampled drafts at
+    // f x the request's temperature; greedy (T=0) unchanged; default 1.0.
+    float q_temp_scale = [] {
+        const char* name = "MAYA_DS4_DRAFT_TSCALE";   // (the message names the variable the value came from)
+        const char* e = std::getenv(name);
+        if (e == nullptr) { name = "DS4_DRAFT_TSCALE"; e = std::getenv(name); }
+        if (e == nullptr) { name = "MAYA_DS4_DSPARK_QTEMP"; e = std::getenv(name); }
+        if (e == nullptr) { name = "DS4_DSPARK_QTEMP"; e = std::getenv(name); }
+        if (e == nullptr || *e == '\0') return 1.0f;
+        char* end = nullptr;
+        const float f = std::strtof(e, &end);   // (bare atof took "abc" as 0 and "" as 0 - a typo silently disabled
+        if (end == e || *end != '\0' || !std::isfinite(f) || f <= 0.0f) {   // the scale, and an inf scaled every temperature)
+            std::fprintf(stderr, "%s: a positive finite number is needed, not \"%s\" (scale 1.0)\n", name, e);
+            return 1.0f;
+        }
+        return f;
+    }();
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
     // DS4_DSPARK_LAZY=0: the drafter's head, markov steps and confidences on every row of its block (else only the
     // rows the round's cut can still keep - the same drafts and confidences, bit for bit)
