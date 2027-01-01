@@ -15,6 +15,7 @@
 #include "ds4_ar_plan.hpp"
 #include "ds4_borrow.hpp"
 #include "ds4_cache_swap.hpp"
+#include "ds4_expert_prefetch.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_cpu_prefill_state.hpp"
 #include "ds4_ablate.hpp"
@@ -3691,6 +3692,10 @@ struct Model::Impl {
     std::vector<SwapBufs> sw_bufs;
     std::vector<std::thread> cache_ths;
     int sw_inflight = 0;
+    // 137: opt-in predictive prefetch bookkeeping (MAYA_DS4_EXPERT_PREFETCH=1): same-layer next-token
+    // candidates from the draft's router picks feed the existing cache_queue swap path; the expert
+    // cache stays the single placement owner.
+    prefetch::Book prefetch_book;
     // a run of chunks borrowing the lending devices' tails (borrow_begin / borrow_end): whether one does now, the
     // pinned staging that reads the experts back after it (rf_bytes each), what that read back in all
     bool lent = false;
@@ -6820,6 +6825,20 @@ struct Model::Impl {
         }
         if (const char* v = std::getenv("DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
+        {
+            const char* pf = ds4_env("DS4_EXPERT_PREFETCH");
+            const bool pf_on = pf != nullptr && std::strcmp(pf, "off") != 0 && std::atoi(pf) != 0;
+            if (pf_on) {
+                const char* pn = ds4_env("DS4_EXPERT_PREFETCH_N");
+                prefetch::Config pcfg;
+                pcfg.enabled = true;
+                pcfg.slots_per_layer = 0;   // the existing expert cache bounds the real slots
+                pcfg.max_prefetch = pn != nullptr ? (size_t) std::max(1, std::atoi(pn)) : 4u;
+                prefetch_book.set_config(pcfg);
+                std::fprintf(stderr, "ds4: predictive expert prefetch on (same-layer draft locality, at most %zu candidates a layer)\n",
+                             pcfg.max_prefetch);
+            }
+        }
         // (a GGUF: 32 too while streamed experts land in them, DS4_LAND - the link's bytes stay in VRAM)
         recent_n = std::max(0, (int) env_f("DS4_RECENT", chunk > 0 && (!file_experts || (pk.gguf && ln_land) || pk.fitq) ? 32.0f : 0.0f));
         if (chunk > 0) {
@@ -19486,6 +19505,43 @@ struct Model::Impl {
     void cache_queue() {
         bool queued = false, rqueued = false;
         for (Layer& l : L) {
+            if (prefetch_book.enabled() && l.spare_vram >= 0 && !l.swap_pending && sw_inflight < c_inflight) {
+                int cand = -1;
+                for (uint32_t pe : prefetch_book.candidates((uint64_t) l.il)) {
+                    if (pe >= (uint32_t) l.n_exp) continue;
+                    const int e = (int) pe;
+                    if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) continue;
+                    bool filling = false;
+                    for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
+                    if (filling || (l.hr_n > 0 && hr_filling(l, e))) continue;
+                    cand = e;
+                    break;
+                }
+                if (cand >= 0) {
+                    // the victim by heat alone, the same rule the heat path uses: a just-landed
+                    // prefetch is book-Prefetched and still cold, and evicting those first churns
+                    // the pool (measured: every landed candidate evicted before its next pick) -
+                    // a landed expert lives exactly as long as its pick heat merits.
+                    int cold = -1;
+                    for (int e = 0; e < l.n_exp; ++e) {
+                        const int sl = l.slot[(size_t) e];
+                        if (sl < 0 || (l.rc_n > 0 && sl >= l.rc_base && sl < l.rc_base + l.rc_n)) continue;
+                        if (cold < 0 || l.heat[(size_t) e] < l.heat[(size_t) cold]) cold = e;
+                    }
+                    if (cold >= 0) {
+                        l.swap_pending = true;
+                        l.sw_in = cand;
+                        ++sw_inflight;
+                        Swap sw{l.il, cand, cold};
+                        sw.win = win_now.load(std::memory_order_relaxed);
+                        if (copy_mode && l.ram[(size_t) cand] >= 0) sw.ram = copy_spare[(size_t) l.il];
+                        prefetch_book.on_evict((uint64_t) l.il, (uint32_t) cold);
+                        std::lock_guard<std::mutex> lk(sw_mu);
+                        sw_queue.push_back(sw);
+                        queued = true;
+                    }
+                }
+            }
             if (l.cpu_hits.empty()) continue;
             std::vector<int> hits;
             hits.swap(l.cpu_hits);
@@ -23228,6 +23284,9 @@ struct Model::Impl {
                         if (e < 0 || e >= l.n_exp) continue;
                         ++pr[e];
                         l.heat[(size_t) e] += 1.0f;
+                        if (prefetch_book.enabled())   // 137: the one-GPU lane's picks feed the book (a helper's
+                            prefetch_book.on_pick((uint64_t) li, (uint32_t) e,   // expert is GPU-served already)
+                                                  l.slot[(size_t) e] >= 0 || helper_owned(l, e));
                         if (fl != nullptr) {
                             ++st.ahead_picks;
                             st.ahead_hit_k += fl[e] & 1;
@@ -23265,6 +23324,15 @@ struct Model::Impl {
                         } else if (l.rc_n > 0 && l.slot[(size_t) e] >= l.rc_base && l.slot[(size_t) e] < l.rc_base + l.rc_n)
                             l.rc_stamp[(size_t) (l.slot[(size_t) e] - l.rc_base)] = rc_clock.load(std::memory_order_relaxed);
                     }
+                }
+                if (prefetch_book.enabled()) {   // 137: the window's picks predict the next same-layer token's
+                    std::vector<uint32_t> pfp;
+                    for (int t = 0; t < T; ++t)
+                        for (int i = 0; i < l.k_exp; ++i) {
+                            const int e = r.ids[t][i];
+                            if (e >= 0 && e < l.n_exp) pfp.push_back((uint32_t) e);
+                        }
+                    (void) prefetch_book.prefetch((uint64_t) li, pfp);
                 }
                 if (rtrace != nullptr) {
                     const int32_t hdr[4] = {'R', li, T, l.k_exp};
@@ -37318,7 +37386,17 @@ struct Model::Impl {
                 if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
                 if (held_out(l, e)) ++st.lend_picks;   // (its slot under a prompt's kept room)
                 per[(size_t) e].push_back({t, i});
+                if (prefetch_book.enabled()) prefetch_book.on_pick((uint64_t) l.il, (uint32_t) e, l.slot[(size_t) e] >= 0);
             }
+        }
+        if (prefetch_book.enabled()) {
+            std::vector<uint32_t> pfp;
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < l.k_exp; ++i) {
+                    const int e = h_idx[t * kPicks + i];
+                    if (e >= 0 && e < l.n_exp) pfp.push_back((uint32_t) e);
+                }
+            (void) prefetch_book.prefetch((uint64_t) l.il, pfp);
         }
         int nslots = 0;
         for (int e = 0; e < l.n_exp; ++e) {
@@ -38414,6 +38492,18 @@ struct Model::Impl {
         cudaSetDevice(cur);
     }
 
+    void sync_prefetch_stats() {
+        const prefetch::Counters pc = prefetch_book.counters();
+        st.prefetch_predicted = (int64_t) pc.predicted;
+        st.prefetch_skipped_hot = (int64_t) pc.skipped_hot;
+        st.prefetch_crowded = (int64_t) pc.crowded;
+        st.prefetch_hits = (int64_t) pc.hits;
+        st.prefetch_misses = (int64_t) pc.misses;
+        st.prefetch_produced = (int64_t) pc.produced;
+        st.prefetch_evicted_prefetched = (int64_t) pc.evicted_prefetched;
+        st.prefetch_evicted_produced = (int64_t) pc.evicted_produced;
+    }
+
     std::vector<std::string> info_lines() const {
         std::vector<std::string> v;
         int nh = 0;
@@ -39133,7 +39223,12 @@ unsigned Model::graphs_windows() const {
 #endif
 }
 void Model::save_profile() const { p_->save_profile(); }
-const Stats& Model::stats() const { return p_->st; }
+const Stats& Model::stats() const {
+    // the prefetch book is thread-guarded and lives in the impl: pulling its counters into st here
+    // (a const method writing through p_) keeps every reader of st seeing one coherent snapshot
+    p_->sync_prefetch_stats();
+    return p_->st;
+}
 std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }
 Model::Tiers Model::tiers() const {

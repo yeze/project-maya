@@ -5610,6 +5610,17 @@ int main(int argc, char** argv) {
                          "head wait %.2f, Engram reads %.2f\n",
                  (s.layer_ms - s0.layer_ms) / nt, (s.gpu_wait_ms - s0.gpu_wait_ms) / nt, (s.cpu_ms - s0.cpu_ms) / nt,
                  (s.head_ms - s0.head_ms) / nt, (s.engram_ms - s0.engram_ms) / nt);
+    if (s.prefetch_predicted > s0.prefetch_predicted || s.prefetch_hits > s0.prefetch_hits ||
+        s.prefetch_misses > s0.prefetch_misses || s.prefetch_evicted_prefetched > s0.prefetch_evicted_prefetched)
+        std::fprintf(stderr, "prefetch: predicted %lld, skipped_hot %lld, crowded %lld, hits %lld, misses %lld, "
+                             "evicted prefetched %lld produced %lld\n",
+                     (long long) (s.prefetch_predicted - s0.prefetch_predicted),
+                     (long long) (s.prefetch_skipped_hot - s0.prefetch_skipped_hot),
+                     (long long) (s.prefetch_crowded - s0.prefetch_crowded),
+                     (long long) (s.prefetch_hits - s0.prefetch_hits),
+                     (long long) (s.prefetch_misses - s0.prefetch_misses),
+                     (long long) (s.prefetch_evicted_prefetched - s0.prefetch_evicted_prefetched),
+                     (long long) (s.prefetch_evicted_produced - s0.prefetch_evicted_produced));
     if (s.store_slots > 0)   // --ssd-cache
         std::fprintf(stderr, "RAM store: a token's CPU-lane experts %.2f from it, %.2f read (%.2f of them in place: no slot); "
                              "the lane waited %.2f ms a token for its reads; %lld put in from VRAM, %lld guesses (%lld "
