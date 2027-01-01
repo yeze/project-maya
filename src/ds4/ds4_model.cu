@@ -16,6 +16,7 @@
 #include "ds4_borrow.hpp"
 #include "ds4_cache_swap.hpp"
 #include "ds4_expert_prefetch.hpp"
+#include "ds4_mem_ledger_observe.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_cpu_prefill_state.hpp"
 #include "ds4_ablate.hpp"
@@ -38634,6 +38635,7 @@ struct Model::Impl {
             v.push_back("NOTE images: OFF - the model's vision tower did not load (" + why + ")");
             v.push_back("INFO vision=off");
         }
+        maya::ds4::mem::observe_vram_lines(v);  // (141 slice 4: MAYA_DS4_MEM_LEDGER=observe logs one MEM_LEDGER line a GPU; off: no-op)
         return v;
     }
 };
