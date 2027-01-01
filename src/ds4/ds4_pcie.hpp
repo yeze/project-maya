@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -180,8 +181,13 @@ inline std::string cal_get(const std::string& file, const std::string& key) {
     return out;
 }
 template <class Replace>
-inline void cal_put(const std::string& file, const std::string& key, const std::string& vals, Replace replace) {
-    const os::file_lock lock(file);   // the whole read-modify-write is one critical section
+inline void cal_put(const std::string& file, const std::string& key, const std::string& vals, Replace replace,
+                    bool locked = false) {
+    // The whole read-modify-write is one critical section under the file's lock.  A caller that already holds
+    // that lock itself (cal_store's put_locked, which skips the write where it cannot take it) passes
+    // locked=true: a second flock on the same sidecar would deadlock this process against itself.
+    std::unique_ptr<os::file_lock> lock;
+    if (!locked) lock = std::make_unique<os::file_lock>(file);
     std::string keep;
     if (FILE* f = std::fopen(file.c_str(), "r")) {
         char line[4096];

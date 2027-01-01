@@ -94,7 +94,8 @@ inline bool put_locked(const std::string& file, const std::string& site, const s
     const write_lock lk(file);   // (the whole read-modify-write is one critical section)
     if (!lk.ok()) return false;  // (no lock: skip the write rather than race)
     pcie::cal_put(file, site + " | " + hw_scope, vals,
-                  [](const std::string& a, const std::string& b) { return std::rename(a.c_str(), b.c_str()) == 0; });
+                  [](const std::string& a, const std::string& b) { return std::rename(a.c_str(), b.c_str()) == 0; },
+                  /*locked=*/true);   // (write_lock above holds the sidecar's lock; cal_put must not re-take it)
     return true;
 }
 
